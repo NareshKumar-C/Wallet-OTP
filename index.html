@@ -1,0 +1,1360 @@
+<!doctype html>
+<html lang="ta">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+
+<title>Selavu Kanakku</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0c0524">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Selavu">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<meta name="claude:search" content="Daily expense and balance tracker in Tanglish. Log in with a mobile number, set the month's amount, add each spend with time and notes, browse earlier months and download a day or month as PDF.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preload" href="fonts/roboto-slab.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/jost.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="wallet.css">
+
+<link rel="stylesheet" href="extras.css">
+</head>
+<body>
+<main id="app"><h1>Selavu Kanakku</h1><p class="mute">Unga kanakku load aaguthu…</p></main>
+<script src="art.js"></script>
+<script src="expense-reader.js"></script>
+<script>
+(()=>{
+const app=document.getElementById('app');
+const {icon,horizon,contours,orbit}=WalletUI;
+const pad=n=>String(n).padStart(2,'0');
+const today=()=>{const d=new Date();return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`};
+const nowT=()=>{const d=new Date();return `${pad(d.getHours())}:${pad(d.getMinutes())}`};
+const inr=n=>'₹'+Number(n).toLocaleString('en-IN',{maximumFractionDigits:2});
+const t12=t=>{const[h,m]=t.split(':').map(Number);return `${h%12||12}:${pad(m)} ${h<12?'AM':'PM'}`};
+const dayName=d=>new Date(d+'T00:00').toLocaleDateString('en-IN',{weekday:'short',day:'numeric',month:'short'});
+const monName=m=>new Date(m+'-01T00:00').toLocaleDateString('en-IN',{month:'long',year:'numeric'});
+function el(tag,props,...kids){const e=document.createElement(tag);Object.assign(e,props||{});e.append(...kids.filter(k=>k!=null&&k!==false));return e}
+const sess={get(){try{return localStorage.getItem('sk_session')}catch{return this.v||null}},set(v){this.v=v;try{v?localStorage.setItem('sk_session',v):localStorage.removeItem('sk_session')}catch{}}};
+
+let store,dl=null,local=false,profile=null,months={},ready={p:false,m:false},loadErr='';
+let tab='today',viewMonth=today().slice(0,7),editing=null,flash='',exportText='';
+const blank=()=>({amount:'',note:'',date:'',time:'',type:'out',cat:'',pay:''});
+let draft=blank(),quick='',planTab='bills',openId=null,undo=null,toastT=null,dirty=false,filt={q:'',cat:'',pay:''};
+let budgetOpen=null;
+const CHIPS=['Tea','Saapadu','Petrol','Bus','Grocery','Recharge','Medical','Veetu selavu'];
+
+function localStore(key){
+  let mem={profile:null,months:{}};
+  try{mem=JSON.parse(localStorage.getItem(key))||mem}catch{}
+  const save=()=>{try{localStorage.setItem(key,JSON.stringify(mem))}catch{throw new Error('full')}};
+  return{
+    watch(){
+      profile=mem.profile;months=mem.months;ready={p:true,m:true};
+      /* the same account open in another tab: take its changes instead of overwriting them later */
+      const on=ev=>{if(ev.key!==key||!ev.newValue)return;try{mem=JSON.parse(ev.newValue)}catch{return}profile=mem.profile;months=mem.months;sync()};
+      addEventListener('storage',on);return()=>removeEventListener('storage',on);
+    },
+    async saveProfile(p){mem.profile=p;profile=p;save()},
+    async put(m,id,e){(mem.months[m]??={items:{}}).items[id]=e;months=mem.months;save()},
+    async putMany(m,o){Object.assign((mem.months[m]??={items:{}}).items,o);months=mem.months;save()},
+    async importExpenses(groups){
+      // Publish the entire import in one write, leaving the live account intact on a storage error.
+      const next={...mem,months:{...mem.months}};
+      for(const [m,items] of Object.entries(groups)){
+        next.months[m]={...next.months[m],items:{...next.months[m]?.items,...items}};
+      }
+      localStorage.setItem(key,JSON.stringify(next));
+      mem=next;months=next.months;
+    },
+    async remove(){localStorage.removeItem(key)}
+  };
+}
+function cloudStore(pref){
+  const col=pref.collection('months');
+  const fail=()=>{loadErr='Data load aagala. Page ah reload pannunga.';render()};
+  return{
+    watch(){
+      const a=pref.onSnapshot(s=>{if(!s.exists&&s.metadata.fromCache)return;profile=s.exists?s.data():null;ready.p=true;sync()},fail);
+      const b=col.onSnapshot(q=>{if(q.empty&&q.metadata.fromCache)return;const o={};q.docs.forEach(d=>o[d.id]=d.data());months=o;ready.m=true;sync()},fail);
+      return()=>{a();b()};
+    },
+    async saveProfile(p){await pref.set(p)},
+    async put(m,id,e){const ref=col.doc(m);if(months[m])await ref.update({items:{[id]:e}});else await ref.set({items:{[id]:e}})},
+    async putMany(m,o){const ref=col.doc(m);if(months[m])await ref.update({items:o});else await ref.set({items:o})},
+    async importExpenses(groups){
+      for(const [m,items] of Object.entries(groups)){
+        const ref=col.doc(m),current=await ref.get();
+        const merged={...(current.exists?current.data()?.items:{}),...items};
+        if(current.exists)await ref.update({items:merged});else await ref.set({items:merged});
+      }
+    },
+    async remove(){for(const d of (await col.get()).docs)await col.doc(d.id).delete();await pref.delete()}
+  };
+}
+/* re-render on remote changes without wiping a form being typed */
+function sync(){if(app.querySelector('dialog[open]')||dirty||/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName||''))return;render()}
+
+/* all() has spends and income; entries() has only spends */
+const all=m=>Object.entries(months[m]?.items||{}).filter(([,e])=>e&&!e.gone).map(([id,e])=>({id,...e})).sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
+const entries=m=>all(m).filter(e=>e.type!=='in');
+const sum=list=>Math.round(list.reduce((s,e)=>s+e.amount,0)*100)/100;
+function budget(m){const b=profile.budgets||{};const k=Object.keys(b).filter(k=>k<=m).sort().pop();return k?b[k]:null}
+
+const shiftMonth=(m,k)=>{const[y,mo]=m.split('-').map(Number),d=new Date(y,mo-1+k,1);return`${d.getFullYear()}-${pad(d.getMonth()+1)}`};
+async function setBudget(m,amt){
+  const b={...profile.budgets},next=shiftMonth(m,1);
+  /* changing an old month must not silently change the months after it */
+  if(m<today().slice(0,7)&&b[next]==null&&budget(next)!=null)b[next]=budget(next);
+  b[m]=Math.round(amt*100)/100;
+  const p={...profile,budgets:b};await store.saveProfile(p);profile=p;
+}
+/* ================= v5 features ================= */
+const ymd=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const r2=n=>Math.round(n*100)/100;
+const newId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+const lastDay=m=>new Date(+m.slice(0,4),+m.slice(5,7),0).getDate();
+const daysTo=d=>Math.round((new Date(d+'T00:00')-new Date(today()+'T00:00'))/864e5);
+const compact=n=>Math.round(n).toLocaleString('en-IN',{notation:'compact'});
+const sgn=n=>(n<0?'−':'')+inr(Math.abs(n));
+const px=k=>(profile&&profile[k])||[];
+async function saveX(k,v){const p={...profile,[k]:v};await store.saveProfile(p);profile=p}
+async function act(fn,msg){if(await guard(fn)){flash=msg;document.activeElement?.blur();render()}}
+
+/* Categories: [id, emoji, name, colour, words that select it automatically] */
+const CATS=[
+  ['tea','☕','Tea / Snacks','#ffb347',/\b(tea|chai|coffee|kaapi|snacks?|vadai|vada|bajji|juice|biscuit|bakery|ice ?cream)\b/i],
+  ['food','🍛','Saapadu','#ff7a59',/\b(saapadu|sapadu|food|lunch|dinner|breakfast|tiffin|hotel|biriyani|biryani|dosai?|idli|parotta|meals|swiggy|zomato|restaurant)\b/i],
+  ['grocery','🛒','Grocery','#4fc978',/\b(grocery|groceries|maligai|kaai|vegetables?|fruits?|milk|paal|rice|arisi|market|egg|chicken|mutton|fish|supermarket)\b/i],
+  ['petrol','⛽','Petrol','#ff4fa3',/\b(petrol|diesel|fuel|cng)\b/i],
+  ['travel','🚌','Payanam','#37b6ff',/\b(bus|auto|cab|taxi|uber|ola|rapido|train|metro|flight|ticket|toll|parking|travel)\b/i],
+  ['bills','📱','Bill / Recharge','#8f7bff',/\b(recharge|mobile|wifi|internet|broadband|current|electricity|eb|gas|cylinder|water|dth|bill|jio|airtel)\b/i],
+  ['home','🏠','Veedu','#c58bff',/\b(veetu|veedu|rent|vaadagai|house|repair|furniture|maintenance)\b/i],
+  ['health','💊','Medical','#ff6b81',/\b(medical|medicine|doctor|hospital|marundhu|tablet|clinic|pharmacy|gym)\b/i],
+  ['shop','🛍️','Shopping','#ffd34d',/\b(shopping|dress|shirt|saree|shoes?|amazon|flipkart|meesho|clothes)\b/i],
+  ['edu','📚','Padippu','#22d3c5',/\b(school|college|fees?|book|books|course|class|tuition|padippu)\b/i],
+  ['fun','🎬','Jolly','#ff9de0',/\b(movie|cinema|padam|netflix|hotstar|spotify|game|party|trip|tour)\b/i],
+  ['family','👪','Kudumbam','#a3d65c',/\b(amma|appa|family|gift|kudumbam|kuzhandhai|kids?|temple|kovil|function|marriage|kalyanam)\b/i],
+  ['emi','🏦','EMI / Loan','#7f9cff',/\b(emi|loan|insurance|chit|cheetu|credit card|interest)\b/i],
+  ['other','📦','Matradhu','#a9a0c6',null]
+].map(([id,e,n,c,k])=>({id,e,n,c,k}));
+const PAYS=[['cash','💵 Cash'],['upi','📲 UPI'],['card','💳 Card'],['bank','🏦 Bank']];
+const payName=p=>(PAYS.find(x=>x[0]===p)||[])[1]||'';
+const allCats=()=>[...CATS.slice(0,-1),...px('cats').map((c,i)=>({...c,c:['#5ed0ff','#ffa94d','#b0e57c','#f783ac'][i%4]})),CATS[CATS.length-1]];
+const guessCat=note=>{const t=(note||'').toLowerCase();return(px('cats').find(c=>(' '+t.replace(/[^\p{L}\p{M}\p{N}]+/gu,' ')+' ').includes(' '+c.n.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu,' ').trim()+' '))||CATS.find(c=>c.k&&c.k.test(t))||{id:'other'}).id};
+/* entries saved before categories existed get one from their notes */
+const catOf=e=>{const l=allCats();return l.find(c=>c.id===e.cat)||l.find(c=>c.id===guessCat(e.note))};
+
+const isIn=e=>e.type==='in';
+const income=m=>sum(all(m).filter(isIn));
+const spentOf=l=>sum(l.filter(e=>!isIn(e)));
+/* money that left or came back through kadan and savings goals */
+function adjust(m){
+  let t=0;const on=(d,v)=>{if(d.slice(0,7)===m)t+=v};
+  px('loans').forEach(l=>{const s=l.dir==='give'?-1:1;on(l.date,s*l.amount);(l.pays||[]).forEach(p=>on(p.date,-s*p.amount))});
+  px('goals').forEach(g=>(g.saves||[]).forEach(s=>on(s.date,-s.amount)));
+  return r2(t);
+}
+const leftOf=m=>r2((budget(m)||0)+income(m)-sum(entries(m))+adjust(m));
+function byCat(list){const o=new Map();list.forEach(e=>{const c=catOf(e);o.set(c.id,{cat:c,total:r2((o.get(c.id)?.total||0)+e.amount),n:(o.get(c.id)?.n||0)+1})});return[...o.values()].sort((a,b)=>b.total-a.total)}
+
+/* small UI helpers */
+function pick(label,id,opts,val){const s=el('select',{id},...opts.map(([v,t])=>el('option',{value:v,textContent:t})));s.value=val;return[el('label',{htmlFor:id},label,s),s]}
+function seg(opts,val,on,label){return el('div',{className:'seg',role:'group',ariaLabel:label||''},...opts.map(([v,t])=>el('button',{type:'button',textContent:t,ariaPressed:String(v===val),onclick:()=>on(v)})))}
+function sure(label,fn){const b=el('button',{type:'button',className:'sm',textContent:label});b.onclick=()=>{if(b.dataset.sure)fn();else{b.dataset.sure=1;b.textContent='Sure ah? Thirumba thattunga'}};return b}
+function meter(pct,col){const i=el('i'),b=el('div',{className:'bar'},i);i.style.setProperty('--p',Math.max(0,Math.min(100,pct)));if(col)i.style.setProperty('--c',col);return b}
+const money=(label,id,value)=>field(label,{id,type:'number',inputMode:'decimal',min:0,step:'any',value:value??''});
+const catOpts=()=>allCats().map(c=>[c.id,`${c.e} ${c.n}`]);
+const mute=t=>el('p',{className:'mute',textContent:t});
+const tag=(t,k)=>el('span',{className:'tag '+(k||''),textContent:t});
+const waLink=(label,text)=>el('a',{className:'lnk',href:'https://wa.me/?text='+encodeURIComponent(text),target:'_blank',rel:'noopener',textContent:label});
+function monthNav(){
+  const go=k=>{viewMonth=shiftMonth(viewMonth,k);exportText='';flash='';budgetOpen=null;render()};
+  return el('div',{className:'row'},el('button',{textContent:'←',ariaLabel:'Previous month',onclick:()=>go(-1)}),el('h2',{textContent:monName(viewMonth)}),el('button',{textContent:'→',ariaLabel:'Next month',disabled:viewMonth>=today().slice(0,7),onclick:()=>go(1)}));
+}
+
+/* ---- quick add: "tea 20, petrol 500 upi, nethu bus 30" ---- */
+function parseQuick(text){
+  return text.replace(/\b\d{1,3}(?:,\d{2,3})*,\d{3}\b/g,s=>s.replace(/,/g,'')).split(/[,;\n]+/).map(part=>{
+    let s=part.trim();if(!s)return null;
+    const nums=[...s.matchAll(/(?:₹|\brs\.?|\brupees\b)?\s*(\d+(?:\.\d+)?(?:\s*\+\s*\d+(?:\.\d+)?)*)/gi)],hit=nums.pop();
+    if(!hit)return null;
+    const amount=r2(hit[1].split('+').reduce((a,b)=>a+Number(b),0));
+    if(!(amount>0))return null;
+    s=s.slice(0,hit.index)+' '+s.slice(hit.index+hit[0].length);
+    let pay='',date=today(),type='out';
+    s=s.replace(/\b(upi|gpay|google pay|phonepe|paytm)\b/i,()=>{pay='upi';return''}).replace(/\b(cash|card|bank)\b/i,x=>{if(pay)return x;pay=x.toLowerCase();return''});
+    s=s.replace(/\b(nethu|nethiku|yesterday)\b/i,()=>{const d=new Date();d.setDate(d.getDate()-1);date=ymd(d);return''});
+    s=s.replace(/\b(rs|rupees|rupa|ruba|rooba)\b\.?/gi,'');
+    if(/\b(salary|sambalam|income|varavu|bonus|refund)\b/i.test(s))type='in';
+    const note=s.replace(/\s+/g,' ').trim().slice(0,120);
+    return{amount,note:note.charAt(0).toUpperCase()+note.slice(1),date,time:nowT(),type,cat:type==='in'?'':guessCat(note),pay:pay||lastPay()};
+  }).filter(Boolean);
+}
+const lastPay=()=>{const p=sget('sk_pay');return PAYS.some(x=>x[0]===p)?p:'cash'};
+function quickCard(){
+  const i=el('input',{id:'quick',maxLength:300,placeholder:'tea 20, petrol 500 upi',autocomplete:'off',ariaLabel:'Quick add',value:quick});
+  const prev=el('div',{className:'prev',ariaLive:'polite'}),btn=el('button',{type:'submit',className:'fast-button'},icon('plus'),'Serthuko');
+  const show=()=>{quick=i.value;const l=parseQuick(quick);btn.disabled=!l.length;prev.replaceChildren(...l.map(e=>el('span',{textContent:`${isIn(e)?'💰':catOf(e).e} ${e.note||'(no notes)'}: ${inr(e.amount)} · ${payName(e.pay)}${e.date===today()?'':' · '+dayName(e.date)}`})))};
+  i.oninput=show;
+  const kids=[i];
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(SR)kids.push(el('button',{type:'button',className:'voice',ariaLabel:'Pesi serthuko',onclick:ev=>{
+    const b=ev.currentTarget;let r;try{r=new SR();r.lang='en-IN';r.onresult=x=>{i.value=x.results[0][0].transcript;show()};r.onend=()=>b.replaceChildren(icon('sound'));r.onerror=()=>{prev.replaceChildren(el('span',{textContent:'Kekkala. Type pannunga.'}))};r.start();b.textContent='👂'}catch{b.replaceChildren(icon('sound'))}
+  }},icon('sound')));
+  const err=el('p',{className:'err',role:'alert'});
+  const f=el('form',{className:'card quick-card',noValidate:true},el('h2',null,icon('bolt'),'Vegama serthuko'),el('div',{className:'inl'},...kids),prev,err,btn);
+  let busy=false;
+  f.onsubmit=async ev=>{ev.preventDefault();const l=parseQuick(i.value);if(!l.length||busy)return;busy=true;
+    const by={};l.forEach(e=>(by[e.date.slice(0,7)]??={})[newId()]=e);
+    if(await guard(async()=>{for(const m in by)await store.putMany(m,by[m])},err)){quick='';burst();flash=`${l.length} entry save aachu (${inr(sum(l))})`;document.activeElement?.blur();render()}
+    busy=false};
+  show();return f;
+}
+
+/* ---- alerts on the Inaiku tab ---- */
+const dueDate=(b,m)=>`${m}-${pad(Math.min(b.day,lastDay(m)))}`;
+const billPaid=(b,m)=>Object.keys(months).some(k=>all(k).some(e=>e.bill===b.id&&e.bm===m));
+const when=n=>n<0?`${-n} naal thaandiduchu`:n===0?'inaiku':n===1?'naalaikku':`innum ${n} naal`;
+const loanLeft=l=>r2(l.amount-(l.pays||[]).reduce((s,p)=>s+p.amount,0));
+function alertCard(){
+  const m=today().slice(0,7),out=[];
+  px('bills').filter(b=>!billPaid(b,m)).forEach(b=>{const n=daysTo(dueDate(b,m));if(n<=5)out.push(`🔔 ${b.name} ${inr(b.amount)}: ${when(n)}`)});
+  px('loans').filter(l=>l.due&&loanLeft(l)>0).forEach(l=>{const n=daysTo(l.due);if(n<=3)out.push(`🤝 ${l.who} ${l.dir==='give'?'tharanum':'ku kudukkanum'} ${inr(loanLeft(l))}: ${when(n)}`)});
+  const sp=byCat(entries(m)),lim=profile.limits||{};
+  sp.forEach(({cat,total})=>{const L=lim[cat.id];if(L&&total>=L*.8)out.push(total>L?`🚨 ${cat.n} limit thaandiduchu: ${inr(total)} / ${inr(L)}`:`⚠️ ${cat.n} limit kitta vandhuduchu: ${inr(total)} / ${inr(L)}`)});
+  if(!out.length)return null;
+  return el('section',{className:'card alert'},el('h2',{textContent:'Gavaninga'}),...out.map(t=>el('p',{textContent:t})),el('button',{type:'button',className:'sm',textContent:'Plan paaru',onclick:()=>{tab='plan';flash='';render();scrollTo(0,0)}}));
+}
+
+/* ---- calendar + search (Pazhasu tab) ---- */
+function calendarCard(m){
+  const by={};entries(m).forEach(e=>by[e.date]=(by[e.date]||0)+e.amount);
+  const max=Math.max(1,...Object.values(by)),first=new Date(m+'-01T00:00').getDay();
+  const cells=['S','M','T','W','T','F','S'].map(t=>el('span',{textContent:t}));
+  for(let i=0;i<first;i++)cells.push(el('span'));
+  for(let d=1;d<=lastDay(m);d++){
+    const k=`${m}-${pad(d)}`,v=by[k]||0;
+    const b=el('button',{type:'button',className:k===today()?'now':'',ariaLabel:`${dayName(k)} ${inr(v)}`,onclick:()=>document.getElementById('d-'+k)?.scrollIntoView({block:'center',behavior:'smooth'})},String(d),el('small',{textContent:v?compact(v):'\u00a0'}));
+    b.style.setProperty('--h',v?(.18+.5*v/max).toFixed(2):0);cells.push(b);
+  }
+  return el('section',{className:'card'},el('h2',null,icon('history'),'Calendar'),el('div',{className:'cal'},...cells));
+}
+function searchCard(){
+  const i=el('input',{id:'q',type:'search',placeholder:'Tea, petrol, 500…',ariaLabel:'Thedu',value:filt.q});
+  const[l1,c]=pick('Category','fcat',[['','Ellam'],...catOpts(),['in','💰 Varavu']],filt.cat);
+  const[l2,p]=pick('Payment','fpay',[['','Ellam'],...PAYS],filt.pay);
+  const res=el('div',{id:'results',ariaLive:'polite'});
+  const run=()=>{
+    filt={q:i.value,cat:c.value,pay:p.value};const q=filt.q.trim().toLowerCase();
+    if(!q&&!filt.cat&&!filt.pay){res.replaceChildren();return}
+    const hit=Object.keys(months).sort().reverse().flatMap(m=>all(m).reverse()).filter(e=>
+      (!q||(e.note||'').toLowerCase().includes(q)||String(e.amount)===q||(!isIn(e)&&catOf(e).n.toLowerCase().includes(q)))&&
+      (!filt.cat||(filt.cat==='in'?isIn(e):!isIn(e)&&catOf(e).id===filt.cat))&&(!filt.pay||e.pay===filt.pay));
+    const inc=sum(hit.filter(isIn));
+    res.replaceChildren(mute(hit.length?`${hit.length} entry · Selavu ${inr(spentOf(hit))}${inc?` · Varavu ${inr(inc)}`:''}${hit.length>50?' · mudhal 50 kaatturom':''}`:'Edhum kedaikala.'),list(hit.slice(0,50),true));
+  };
+  i.oninput=c.onchange=p.onchange=run;run();
+  return el('section',{className:'card'},el('h2',null,icon('search'),'Thedu (ella maasamum)'),i,el('div',{className:'two'},l1,l2),res);
+}
+
+/* ---- Report tab ---- */
+function donut(rows,total){
+  const top=rows.slice(0,7),rest=r2(total-sum(top.map(r=>({amount:r.total}))));
+  const segs=top.map(r=>[r.total,r.cat.c]);if(rest>0)segs.push([rest,'#a9a0c6']);
+  let off=0;const arcs=segs.map(([v,c])=>{const p=v/total*100,g=segs.length>1?Math.min(.8,p/3):0,s=`<circle cx="21" cy="21" r="15.915" fill="none" stroke="${c}" stroke-width="5.5" stroke-dasharray="${(p-g).toFixed(2)} ${(100-p+g).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}"/>`;off+=p;return s}).join('');
+  const d=el('div',{className:'donut'});d.innerHTML=`<svg viewBox="0 0 42 42" aria-hidden="true">${arcs}</svg>`;
+  d.append(el('div',null,el('b',{textContent:inr(total>=1e4?Math.round(total):total)}),'Motha selavu'));return d;
+}
+function reportView(){
+  const m=viewMonth,cur=today().slice(0,7),items=entries(m),total=sum(items),rows=byCat(items),lim=profile.limits||{},out=[monthNav()];
+  const prevM=shiftMonth(m,-1),dayNo=+today().slice(8),prevAll=entries(prevM),prev=m===cur?prevAll.filter(e=>+e.date.slice(8)<=dayNo):prevAll,prevT=sum(prev),prevBy=Object.fromEntries(byCat(prev).map(r=>[r.cat.id,r.total]));
+  if(!items.length)out.push(el('section',{className:'card'},mascot('md'),mute('Indha maasam selavu edhum illa. Entry serthadhum report inga varum.')));
+  else{
+    out.push(el('section',{className:'card'},el('h2',null,icon('pie'),'Enga pochu panam?'),donut(rows,total),...rows.map(({cat,total:t,n})=>{
+      const was=prevBy[cat.id],L=lim[cat.id];
+      return el('div',{className:'catrow'},el('div',{className:'row'},el('span',{textContent:`${cat.e} ${cat.n}`}),el('b',{textContent:`${inr(t)} · ${Math.round(t/total*100)}%`})),meter(t/total*100,cat.c),
+        el('small',{textContent:`${n} entry${was?` · pona maasam ${inr(was)}`:''}${L?` · limit ${inr(L)}${t>L?' (thaandiduchu)':''}`:''}`}));
+    })));
+    const days=m===cur?dayNo:lastDay(m),used=new Set(items.map(e=>e.date)).size,big=items.reduce((a,b)=>b.amount>a.amount?b:a);
+    const byDay={};items.forEach(e=>byDay[e.date]=(byDay[e.date]||0)+e.amount);const top=Object.entries(byDay).sort((a,b)=>b[1]-a[1])[0];
+    const fact=(l,v)=>el('div',null,l,el('b',{textContent:v}));
+    const diff=prevT?Math.round((total-prevT)/prevT*100):null;
+    out.push(el('section',{className:'card'},el('h2',{textContent:'Mukkiyamaana vishayam'}),el('div',{className:'facts'},
+      fact('Oru naal average',inr(Math.round(total/days))),
+      fact('Selavu illadha naal',`${days-used} / ${days}`),
+      fact('Periya selavu',`${big.note||catOf(big).n} ${inr(big.amount)}`),
+      fact('Adhiga selavu naal',`${dayName(top[0])} ${inr(r2(top[1]))}`),
+      diff!=null&&fact(m===cur?`Pona maasam idhe naal varaikkum`:'Pona maasatha vida',diff===0?'Same':diff>0?`▲ ${diff}% adhigam`:`▼ ${-diff}% kammi`),
+      m===cur&&dayNo>=5&&fact('Idhe madhiri pona maasa kadaisila',inr(Math.round(total/dayNo*lastDay(m)))))));
+    const pay=PAYS.map(([k,n])=>[n,sum(items.filter(e=>e.pay===k))]),un=sum(items.filter(e=>!payName(e.pay)));if(un)pay.push(['Theriyala',un]);
+    out.push(el('section',{className:'card'},el('h2',{textContent:'Eppadi kattuninga?'}),...pay.filter(p=>p[1]).map(([n,v])=>el('div',{className:'catrow'},el('div',{className:'row'},el('span',{textContent:n}),el('b',{textContent:`${inr(v)} · ${Math.round(v/total*100)}%`})),meter(v/total*100)))));
+  }
+  const six=[...Array(6)].map((_,k)=>{const k2=shiftMonth(m,k-5);return{m:k2,t:sum(entries(k2))}}),mx=Math.max(1,...six.map(x=>x.t));
+  out.push(el('section',{className:'card'},el('h2',{textContent:'6 maasa trend'}),el('div',{className:'week six'},...six.map(x=>{const b=el('i');b.style.height=Math.round(x.t/mx*90)+'px';return el('div',{title:inr(x.t)},el('span',{textContent:x.t?compact(x.t):'',style:'display:block'}),b,new Date(x.m+'-01T00:00').toLocaleDateString('en-IN',{month:'short'}))}))));
+  const sumText=[`Selavu Kanakku: ${monName(m)}`,`Varavu: ${inr((budget(m)||0)+income(m))}`,`Selavu: ${inr(total)}`,...(budget(m)!=null?[`Meedhi: ${sgn(leftOf(m))}`]:[]),'',...rows.map(r=>`${r.cat.e} ${r.cat.n}: ${inr(r.total)}`)].join('\n');
+  out.push(el('section',{className:'card'},el('h2',{textContent:'Download / Share'}),el('div',{className:'chips'},
+    el('button',{type:'button',textContent:'📄 PDF',onclick:()=>download(all(m),`selavu-${m}.pdf`)}),
+    el('button',{type:'button',textContent:'📊 Excel (CSV)',onclick:()=>downloadCsv(all(m),`selavu-${m}.csv`)}),
+    waLink('WhatsApp summary',sumText))));
+  return out;
+}
+
+/* ---- Plan tab ---- */
+function planView(){
+  const tabs=seg([['bills','Bills'],['loans','Kadan'],['goals','Semippu'],['limits','Limit']],planTab,v=>{planTab=v;openId=null;flash='';render()},'Plan');
+  return[tabs,...({bills:billsView,loans:loansView,goals:goalsView,limits:limitsView}[planTab])()];
+}
+function billsView(){
+  const m=today().slice(0,7),bills=[...px('bills')].sort((a,b)=>a.day-b.day),open=bills.filter(b=>!billPaid(b,m));
+  const[l1,n]=field('Bill peyar',{id:'bn',maxLength:40,placeholder:'Rent, EB, EMI…'}),[l2,a]=money('Amount (₹)','ba'),[l3,d]=field('ovvoru maasamum endha thethi? (1-31)',{id:'bd',type:'number',inputMode:'numeric',min:1,max:31});
+  const[l4,c]=pick('Category','bc',catOpts(),'bills');n.oninput=()=>{const g=guessCat(n.value);if(g!=='other')c.value=g};
+  return[el('section',{className:'card'},titleAction('Maasa bills','Budget check','calc',budgetCheck),bills.length?mute(open.length?`Innum kattanum: ${inr(sum(open))}`:'Indha maasam ellam kattiyachu 🎉'):mute('Rent, EMI, recharge madhiri maasa maasam vara bills ah inga serunga. Due vandha Inaiku page la kaatum.'),
+    ...bills.map(b=>{const paid=billPaid(b,m),n=daysTo(dueDate(b,m));
+      return el('div',{className:'item'},el('div',{className:'row'},el('b',{textContent:`${allCats().find(x=>x.id===b.cat)?.e||'🧾'} ${b.name}`}),el('b',{textContent:inr(b.amount)})),
+        el('div',{className:'row'},tag(paid?'✓ Kattiyachu':`${dayName(dueDate(b,m))} · ${when(n)}`,paid?'ok':n<0?'bad':''),el('span',{className:'chips'},
+          !paid&&el('button',{type:'button',className:'sm',textContent:'Kattiten',onclick:ev=>{ev.currentTarget.disabled=true;act(()=>store.put(m,newId(),{amount:b.amount,note:b.name,date:today(),time:nowT(),type:'out',cat:b.cat,pay:lastPay(),bill:b.id,bm:m}),`${b.name} selavu la serthachu`)}}),
+          sure('Delete',()=>act(()=>saveX('bills',px('bills').filter(x=>x.id!==b.id)),'Bill delete aachu')))))}),),
+  form('Pudhu bill','',[l1,el('div',{className:'two'},l2,l4),l3],'Bill serthuko',async err=>{
+    const amt=r2(Number(a.value)),day=Number(d.value),name=n.value.trim();
+    if(!name||!(amt>0)){err.textContent='Peyar, amount rendum venum.';return}
+    if(!Number.isInteger(day)||day<1||day>31){err.textContent='1 la irundhu 31 kulla thethi podunga.';return}
+    if(await guard(()=>saveX('bills',[...px('bills'),{id:newId(),name,amount:amt,day,cat:c.value}]),err)){flash='Bill save aachu';document.activeElement?.blur();render()}
+  })];
+}
+/* one amount box that opens under a kadan or goal */
+function amountRow(id,label,value,ok){
+  const[l,i]=money(label,'pay-'+id,value),err=el('p',{className:'err',role:'alert'});
+  const f=el('form',{noValidate:true},l,err,el('div',{className:'chips'},el('button',{type:'submit',className:'sm',textContent:'Save'}),el('button',{type:'button',className:'sm',textContent:'Cancel',onclick:()=>{openId=null;render()}})));
+  let busy=false;
+  f.onsubmit=async ev=>{ev.preventDefault();if(busy)return;const v=r2(Number(i.value));if(!(v>0)){err.textContent='Amount podunga.';return}const bad=ok.check?.(v);if(bad){err.textContent=bad;return}busy=true;if(await guard(()=>ok.save(v),err)){openId=null;flash=ok.msg;document.activeElement?.blur();render()}busy=false};
+  return f;
+}
+function loansView(){
+  const loans=px('loans'),live=loans.filter(l=>loanLeft(l)>0),done=loans.filter(l=>loanLeft(l)<=0),tot=d=>r2(live.filter(l=>l.dir===d).reduce((s,l)=>s+loanLeft(l),0));
+  const upd=(id,fn)=>saveX('loans',px('loans').map(l=>l.id===id?fn(l):l));
+  const row=l=>{const left=loanLeft(l),give=l.dir==='give',n=l.due?daysTo(l.due):null;
+    return el('div',{className:'item'},el('div',{className:'row'},el('b',{textContent:`${give?'↗':'↙'} ${l.who}`}),el('b',{textContent:left>0?inr(left):inr(l.amount)})),
+      mute(`${give?'Naan kuduthen':'Naan vaanginen'} ${inr(l.amount)} · ${dayName(l.date)}${l.note?' · '+l.note:''}`),
+      l.pays?.length?meter((l.amount-left)/l.amount*100,'#22d3c5'):null,
+      el('div',{className:'row'},left<=0?tag('✓ Mudinjadhu','ok'):l.due?tag(`Due: ${when(n)}`,n<0?'bad':''):el('span'),el('span',{className:'chips'},
+        left>0&&el('button',{type:'button',className:'sm',textContent:give?'Panam vandhuchu':'Thiruppi kuduthen',onclick:()=>{openId=l.id;render();document.getElementById('pay-'+l.id)?.focus()}}),
+        left>0&&give&&waLink('Nyabagapaduthu',`Vanakkam ${l.who}, ${dayName(l.date)} anniku kudutha panathula ${inr(left)} innum irukku${l.note?` (${l.note})`:''}. Mudiyumbodhu anuppunga. Nandri!`),
+        sure('Delete',()=>act(()=>saveX('loans',px('loans').filter(x=>x.id!==l.id)),'Kadan delete aachu')))),
+      openId===l.id&&amountRow(l.id,'Evlo? (₹)',left,{check:v=>v>left?`Meedhi ${inr(left)} dhaan irukku.`:'',save:v=>upd(l.id,x=>({...x,pays:[...(x.pays||[]),{amount:v,date:today()}]})),msg:'Kadan update aachu'}));
+  };
+  const[l1,w]=field('Yaar?',{id:'lw',maxLength:40}),[l2,a]=money('Amount (₹)','la'),[l3,d]=field('Date',{id:'ld',type:'date',max:today(),value:today()}),[l4,u]=field('Thiruppi tharum naal (optional)',{id:'lu',type:'date'}),[l5,n]=field('Notes (optional)',{id:'ln',maxLength:80});
+  const[l6,dir]=pick('Enna?','ldir',[['give','↗ Naan kuduthen'],['take','↙ Naan vaanginen']],'give');
+  return[el('section',{className:'card'},el('h2',{textContent:'Kadan'}),el('div',{className:'facts'},el('div',null,'Enakku varanum',el('b',{textContent:inr(tot('give'))})),el('div',null,'Naan kudukkanum',el('b',{textContent:inr(tot('take'))}))),
+      mute('Kudutha / vaangina panam unga meedhi amount la thaanaa kazhiyum / serum.'),...live.map(row),...done.map(row)),
+    form('Pudhu kadan','',[l6,el('div',{className:'two'},l1,l2),el('div',{className:'two'},l3,l4),l5],'Kadan serthuko',async err=>{
+      const amt=r2(Number(a.value)),who=w.value.trim(),date=d.value||today();
+      if(!who||!(amt>0)){err.textContent='Peyar, amount rendum venum.';return}
+      if(date>today()){err.textContent='Future date poda mudiyathu.';return}
+      if(u.value&&u.value<date){err.textContent='Due date kadan date ku appuram irukkanum.';return}
+      if(await guard(()=>saveX('loans',[{id:newId(),who,dir:dir.value,amount:amt,date,due:u.value||'',note:n.value.trim(),pays:[]},...px('loans')]),err)){flash='Kadan save aachu';document.activeElement?.blur();render()}
+    }),splitForm()];
+}
+function splitForm(){
+  const[l1,t]=money('Motha bill (₹)','st'),[l2,w]=field('Kooda irundhavanga (comma pottu)',{id:'sw',maxLength:200,placeholder:'Kumar, Priya'}),[l3,n]=field('Edhukku?',{id:'sn',maxLength:80,placeholder:'Dinner'}),out=mute('');
+  const calc=()=>{const names=[...new Set(w.value.split(',').map(x=>x.trim().slice(0,40)).filter(Boolean))],total=r2(Number(t.value)),each=Math.floor(total/(names.length+1)*100)/100;return{names,total,each,mine:r2(total-each*names.length)}};
+  t.oninput=w.oninput=()=>{const c=calc();out.textContent=c.total>0&&c.names.length?`Oruthar ku ${inr(c.each)} · unga pangu ${inr(c.mine)}`:''};
+  let busy=false;
+  return form('Bill pirichuko','Neenga full bill kattuninga na, unga pangu selavu la serum; mathavanga pangu kadan la serum.',[l1,l2,l3,out],'Pirichu serthuko',async err=>{
+    const c=calc();if(busy)return;
+    if(!(c.total>0)||!c.names.length||!(c.each>0)){err.textContent='Amount, peyar rendum podunga.';return}
+    busy=true;const note=n.value.trim()||'Split bill',date=today(),id=newId();
+    if(await guard(async()=>{
+      await store.put(date.slice(0,7),id,{amount:c.mine,note,date,time:nowT(),type:'out',cat:guessCat(note),pay:lastPay()});
+      await saveX('loans',[...c.names.map(who=>({id:newId(),who,dir:'give',amount:c.each,date,due:'',note,pays:[]})),...px('loans')]);
+    },err)){flash=`Pirichachu: unga pangu ${inr(c.mine)}`;document.activeElement?.blur();render()}
+    busy=false;
+  });
+}
+const saved=g=>r2((g.saves||[]).reduce((s,x)=>s+x.amount,0));
+function goalsView(){
+  const goals=px('goals'),upd=(id,v)=>saveX('goals',px('goals').map(g=>g.id===id?{...g,saves:[...(g.saves||[]),{amount:v,date:today()}]}:g));
+  const[l1,n]=field('Edhukku semikkuringa?',{id:'gn',maxLength:40,placeholder:'Bike, phone, trip…'}),[l2,t]=money('Evlo venum? (₹)','gt'),[l3,by]=field('Eppo kulla? (optional)',{id:'gb',type:'date',min:today()});
+  return[el('section',{className:'card'},el('h2',{textContent:'Semippu goals'}),mute(goals.length?`Motha semippu: ${inr(sum(goals.map(g=>({amount:saved(g)}))))}. Idhu meedhi amount la irundhu thani ah eduthu vechadhu.`:'Oru goal podunga, konjam konjama semichu adainga.'),
+    ...goals.map(g=>{const s=saved(g),left=r2(g.target-s),pct=Math.floor(s/g.target*100),mon=g.by?Math.max(1,(+g.by.slice(0,4)-+today().slice(0,4))*12+(+g.by.slice(5,7)-+today().slice(5,7))+1):0;
+      return el('div',{className:'item'},el('div',{className:'row'},el('b',{textContent:'🎯 '+g.name}),tag(left<=0?'🎉 Adanjachu!':pct+'%',left<=0?'ok':'')),meter(pct,'#22d3c5'),
+        mute(`${inr(s)} / ${inr(g.target)}${left>0&&g.by?daysTo(g.by)>=0?` · maasam ${inr(Math.ceil(left/mon))} semikkanum (${dayName(g.by)} ${g.by.slice(0,4)})`:' · thethi mudinjuduchu':''}`),
+        el('div',{className:'chips'},el('button',{type:'button',className:'sm',textContent:'+ Semi',onclick:()=>{openId=g.id;render();document.getElementById('pay-'+g.id)?.focus()}}),
+          s>0&&el('button',{type:'button',className:'sm',textContent:'− Edu',onclick:()=>{openId='-'+g.id;render();document.getElementById('pay--'+g.id)?.focus()}}),
+          sure('Delete',()=>act(()=>saveX('goals',px('goals').filter(x=>x.id!==g.id)),'Goal delete aachu. Semicha panam meedhi ku thirumbiduchu'))),
+        openId===g.id&&amountRow(g.id,'Evlo semikkuringa? (₹)','',{save:async v=>{await upd(g.id,v);if(s<g.target&&s+v>=g.target)burst()},msg:'Semippu serthachu 👏'}),
+        openId==='-'+g.id&&amountRow('-'+g.id,'Evlo edukkuringa? (₹)','',{check:v=>v>s?`${inr(s)} dhaan irukku.`:'',save:v=>upd(g.id,-v),msg:'Semippu la irundhu eduthachu'}))})),
+  form('Pudhu goal','',[l1,l2,l3],'Goal serthuko',async err=>{
+    const amt=r2(Number(t.value)),name=n.value.trim();if(!name||!(amt>0)){err.textContent='Peyar, amount rendum venum.';return}
+    if(by.value&&by.value<today()){err.textContent='Varum thethi podunga.';return}
+    if(await guard(()=>saveX('goals',[...px('goals'),{id:newId(),name,target:amt,by:by.value||'',saves:[]}]),err)){flash='Goal save aachu';document.activeElement?.blur();render()}
+  })];
+}
+function limitsView(){
+  const m=today().slice(0,7),lim=profile.limits||{},by=Object.fromEntries(byCat(entries(m)).map(r=>[r.cat.id,r.total])),set=allCats().filter(c=>lim[c.id]);
+  const[l1,c]=pick('Category','lc',catOpts(),'food'),[l2,a]=money('Maasa limit (₹)','lam');
+  return[el('section',{className:'card'},el('h2',{textContent:'Category limit'}),mute(set.length?monName(m):'Oru category ku maasam evlo nu limit podunga. 80% vandhaa solluvom.'),
+    ...set.map(x=>{const v=by[x.id]||0,L=lim[x.id],p=v/L*100;return el('div',{className:'item'},el('div',{className:'row'},el('b',{textContent:`${x.e} ${x.n}`}),tag(p>100?'Thaandiduchu':Math.round(p)+'%',p>100?'bad':p>=80?'':'ok')),meter(p,p>100?'#ff4f6a':p>=80?'#ffc53d':'#22d3c5'),
+      el('div',{className:'row'},mute(`${inr(v)} / ${inr(L)}`),sure('Eduthudu',()=>act(()=>{const o={...profile.limits};delete o[x.id];return saveX('limits',o)},'Limit eduthachu'))))})),
+  form('Limit podu','',[el('div',{className:'two'},l1,l2)],'Limit save pannu',async err=>{const v=r2(Number(a.value));if(!(v>0)){err.textContent='Amount podunga.';return}
+    if(await guard(()=>saveX('limits',{...profile.limits,[c.value]:v}),err)){flash='Limit save aachu';document.activeElement?.blur();render()}})];
+}
+
+/* ---- files: CSV, backup, restore ---- */
+async function offerFile(blob,name){
+  if(dl){try{await dl.save({filename:name,data:blob});flash=name+' download aachu'}catch(e){if(e&&e.code==='declined')return;flash='Inga download aagala. Indha link ah phone browser (Chrome / Safari) la thirandhu try pannunga.'}render();return}
+  if(exportText?.url)URL.revokeObjectURL(exportText.url);
+  exportText={name,file:new File([blob],name,{type:blob.type}),url:URL.createObjectURL(blob)};
+  render();document.getElementById('pdfcard')?.scrollIntoView({block:'center'});
+}
+function downloadCsv(items,name){
+  if(!items.length){flash='Download panna entries illa.';render();return}
+  /* a leading quote stops Excel from running notes such as "=1+1" as formulas */
+  const q=v=>{let s=String(v);if(/^[=+\-@\t\r]/.test(s))s="'"+s;return'"'+s.replace(/"/g,'""')+'"'};
+  const rows=[['Date','Time','Type','Category','Notes','Payment','Amount'].join(',')].concat(items.map(e=>[e.date,e.time,isIn(e)?'Varavu':'Selavu',isIn(e)?'':q(catOf(e).n),q(e.note||''),e.pay||'',e.amount].join(',')));
+  flash='';offerFile(new Blob(['\ufeff'+rows.join('\r\n')],{type:'text/csv'}),name);
+}
+function backup(){
+  const{pin,...p}=profile;flash='';
+  offerFile(new Blob([JSON.stringify({app:'selavu-kanakku',v:1,at:new Date().toISOString(),profile:p,months})],{type:'application/json'}),`selavu-backup-${today()}.json`);
+}
+/* a backup is a file from outside the app: keep only values with the expected shape */
+const okId=s=>typeof s==='string'&&/^[a-z0-9]{1,40}$/i.test(s),okNum=n=>typeof n==='number'&&isFinite(n)&&n>0&&n<1e12;
+const okDate=s=>typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&!isNaN(new Date(s+'T00:00'))&&ymd(new Date(s+'T00:00'))===s;
+const str=(s,n)=>typeof s==='string'?s.slice(0,n):'';
+const arr=v=>Array.isArray(v)?v.filter(x=>x&&typeof x==='object'):[];
+function cleanBackup(j){
+  if(!j||j.app!=='selavu-kanakku'||typeof j.profile!=='object'||!j.profile||typeof j.months!=='object')throw new Error('bad');
+  const p=j.profile,M={};
+  for(const[m,v]of Object.entries(j.months||{})){if(!/^\d{4}-\d{2}$/.test(m))continue;
+    for(const[id,e]of Object.entries(v?.items||{})){if(!okId(id)||!e||e.gone||!okNum(e.amount)||!okDate(e.date)||e.date.slice(0,7)!==m||!/^([01]\d|2[0-3]):[0-5]\d$/.test(e.time))continue;
+      (M[m]??={})[id]={amount:e.amount,note:str(e.note,120),date:e.date,time:e.time,type:isIn(e)?'in':'out',cat:str(e.cat,40),pay:PAYS.some(x=>x[0]===e.pay)?e.pay:'',gone:false,...(okId(e.bill)&&/^\d{4}-\d{2}$/.test(e.bm)?{bill:e.bill,bm:e.bm}:{})}}}
+  const moves=(l,neg)=>arr(l).filter(x=>okDate(x.date)&&(okNum(x.amount)||neg&&okNum(-x.amount))).map(x=>({amount:x.amount,date:x.date}));
+  const nums=o=>Object.fromEntries(Object.entries(o&&typeof o==='object'?o:{}).filter(([k,v])=>/^[a-z0-9-]{1,40}$/i.test(k)&&(v===0||okNum(v))));
+  return{months:M,budgets:Object.fromEntries(Object.entries(nums(p.budgets)).filter(([k])=>/^\d{4}-\d{2}$/.test(k))),limits:nums(p.limits),
+    cats:arr(p.cats).filter(c=>okId(c.id)&&str(c.n,24)).map(c=>({id:c.id,n:str(c.n,24),e:str(c.e,8)||'🏷️'})),
+    bills:arr(p.bills).filter(b=>okId(b.id)&&str(b.name,40)&&okNum(b.amount)&&Number.isInteger(b.day)&&b.day>0&&b.day<32).map(b=>({id:b.id,name:str(b.name,40),amount:b.amount,day:b.day,cat:str(b.cat,40)})),
+    loans:arr(p.loans).filter(l=>okId(l.id)&&str(l.who,40)&&okNum(l.amount)&&okDate(l.date)).map(l=>({id:l.id,who:str(l.who,40),dir:l.dir==='take'?'take':'give',amount:l.amount,date:l.date,due:okDate(l.due)?l.due:'',note:str(l.note,80),pays:moves(l.pays)})),
+    goals:arr(p.goals).filter(g=>okId(g.id)&&str(g.name,40)&&okNum(g.target)).map(g=>({id:g.id,name:str(g.name,40),target:g.target,by:okDate(g.by)?g.by:'',saves:moves(g.saves,true)}))};
+}
+/* restore only adds what is missing; nothing already in the account is overwritten */
+async function restore(file){
+  let b;try{if(file.size>2e7)throw 0;b=cleanBackup(JSON.parse(await file.text()))}catch{flash='Idhu sariyana Selavu backup file illa.';render();return}
+  let n=0;
+  await act(async()=>{
+    for(const m in b.months){const add={};for(const id in b.months[m])if(!months[m]?.items?.[id]||months[m].items[id].gone){add[id]=b.months[m][id];n++}if(Object.keys(add).length)await store.putMany(m,add)}
+    const p={...profile,budgets:{...b.budgets,...profile.budgets},limits:{...b.limits,...profile.limits}};
+    for(const k of['cats','bills','loans','goals'])p[k]=[...px(k),...b[k].filter(x=>!px(k).some(y=>y.id===x.id))];
+    await store.saveProfile(p);profile=p;
+  },'');
+  if(!flash){flash=`Restore aachu: ${n} entry serthachu`;render()}
+}
+
+/* ---- PIN lock (keeps casual eyes out; the data itself is not encrypted) ---- */
+let unlocked=false,tries=0,waitTill=0,hiddenAt=0;
+const canPin=()=>!!(window.crypto&&crypto.subtle);
+async function hash(salt,s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(salt+':'+s.trim().toLowerCase()));return[...new Uint8Array(b)].map(x=>pad(x.toString(16))).join('')}
+function lockView(){
+  const check=async(kind,v,err)=>{
+    if(Date.now()<waitTill){err.textContent=`${Math.ceil((waitTill-Date.now())/1000)} second kazhichu try pannunga.`;return false}
+    if(await hash(profile.pin.salt,v)===profile.pin[kind]){tries=0;return true}
+    if(++tries%5===0)waitTill=Date.now()+30000;err.textContent='Thappu. Thirumba try pannunga.';return false};
+  const[l,i]=field('PIN',{id:'pin',type:'password',inputMode:'numeric',maxLength:4,autocomplete:'off',className:'big'});
+  const f=form('PIN podunga','',[l],'Thira',async err=>{if(await check('hash',i.value,err)){unlocked=true;document.activeElement?.blur();render()}else i.value=''});
+  i.oninput=()=>{if(i.value.length===4)f.requestSubmit()};
+  const[l2,w]=field('Ragasiya vaarthai',{id:'word',autocomplete:'off',maxLength:40});
+  const g=form('PIN marandhuducha?','PIN podumbodhu kudutha ragasiya vaarthai ah type pannunga.',[l2],'PIN ah eduthudu',async err=>{
+    if(await check('word',w.value,err)&&await guard(()=>saveX('pin',null),err)){unlocked=true;flash='PIN eduthachu';document.activeElement?.blur();render()}});
+  g.querySelector('button').className='';
+  return[mascot('md'),el('h1',{textContent:`Vanakkam, ${profile.name}`}),f,g,el('button',{type:'button',textContent:'Logout',onclick:logout})];
+}
+function pinCard(){
+  if(!canPin())return null;
+  if(profile.pin)return el('section',{className:'card'},el('h2',{textContent:'🔒 PIN lock on la irukku'}),sure('PIN ah eduthudu',()=>act(()=>saveX('pin',null),'PIN eduthachu')));
+  const[l1,p]=field('4 digit PIN',{id:'np',type:'password',inputMode:'numeric',maxLength:4,autocomplete:'off'}),[l2,w]=field('Ragasiya vaarthai (PIN marandha thevai)',{id:'nw',maxLength:40,autocomplete:'off'});
+  return form('🔒 PIN lock','App thirakkumbodhu PIN kekkum.',[l1,l2],'PIN podu',async err=>{
+    if(!/^\d{4}$/.test(p.value)){err.textContent='4 digit number podunga.';return}
+    if(w.value.trim().length<3){err.textContent='Ragasiya vaarthai kuranjadhu 3 ezhuthu venum.';return}
+    const salt=newId()+newId();
+    if(await guard(async()=>saveX('pin',{salt,hash:await hash(salt,p.value),word:await hash(salt,w.value)}),err)){unlocked=true;flash='PIN pottachu';document.activeElement?.blur();render()}
+  });
+}
+
+/* ---- settings on the Account tab ---- */
+/* Dialogs stay out of the original card flow. */
+function titleAction(title,label,kind,click){
+  const icon=el('span',{ariaHidden:'true'});
+  if(kind==='theme')icon.className='colour';
+  else{
+    const path=kind==='calc'?'M6 2h12a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM8 6h8M8 11h.1M12 11h.1M16 11h.1M8 15h.1M12 15h.1M16 15v3M8 18h.1M12 18h.1':'M12 16V3m-5 5 5-5 5 5M3 14v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5';
+    icon.style.display='flex';
+    icon.innerHTML='<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="'+path+'"/></svg>';
+  }
+  const btn=el('button',{type:'button',className:kind,ariaLabel:label,ariaHasPopup:'dialog',onclick:click},icon,el('span',{textContent:label}));
+  return el('div',{className:'title-action'},el('h2',{textContent:title}),btn);
+}
+function panel(title){
+  const body=el('div',{className:'panel-body'});
+  const close=el('button',{type:'button',ariaLabel:'Close',textContent:'×',onclick:()=>d.close()});
+  const d=el('dialog',{className:'panel'},el('div',{className:'panel-head'},el('h2',{id:'dialog-title',textContent:title}),close),body);
+  d.setAttribute('aria-labelledby','dialog-title');
+  d.onclose=()=>d.remove();
+  d.onclick=e=>{
+    if(e.target!==d||close.disabled)return;
+    const r=d.getBoundingClientRect();
+    if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();
+  };
+  app.append(d);d.showModal();
+  return {d,body,close};
+}
+const themes=[
+  ['night','Iravu'],['day','Pagal'],['kadal','Kadal','dark'],['kaadu','Kaadu','dark'],
+  ['maalai','Maalai','dark'],['malar','Malar','light'],['thendral','Thendral','light'],['manjal','Manjal','light']
+];
+function setTheme(id){
+  const [key,,mode]=themes.find(t=>t[0]===id)||themes[0],root=document.documentElement;
+  root.dataset.theme=key;
+  if(mode)root.dataset.palette=mode;else delete root.dataset.palette;
+  document.querySelector('meta[name=theme-color]').content=getComputedStyle(root).getPropertyValue('--bg').trim();
+}
+function themeCard(){
+  const current=()=>document.documentElement.dataset.theme;
+  const card=el('section',{className:'card'});
+  function apply(key){
+    setTheme(key);sput('sk_theme',key);draw();
+  }
+  function options(){
+    const {body,d}=panel('Choose theme'),grid=el('div',{className:'palette-grid'});
+    for(const [key,name] of themes){
+      const swatch=el('span',{className:'swatch',ariaHidden:'true'},el('i'),el('b'));
+      swatch.dataset.theme=key;
+      grid.append(el('button',{type:'button',className:'palette',ariaPressed:String(current()===key),onclick:()=>{
+        d.close();apply(key);card.querySelector('.theme').focus({preventScroll:true});
+      }},swatch,el('span',{className:'label',textContent:name})));
+    }
+    body.append(grid);
+  }
+  function draw(){
+    const selected=themes.find(t=>t[0]===current());
+    const title=titleAction('Theme',selected?.[2]?selected[1]+' ▾':'More themes','theme',options);
+    const pair=seg([['night','🌙 Iravu'],['day','☀️ Pagal']],current(),key=>{
+      apply(key);card.querySelector('[aria-pressed=true]').focus({preventScroll:true});
+    },'Theme');
+    card.replaceChildren(title,pair);
+  }
+  draw();return card;
+}
+function budgetCheck(){
+  const {body}=panel('Budget check');
+  const [label,input]=field('Pudhu selavu (₹) · optional',{id:'trial',type:'number',inputMode:'decimal',step:'.01',min:'0',placeholder:'0',autocomplete:'off'});
+  const data=el('div'),out=el('div',{className:'estimate',ariaLive:'polite'});
+  const row=(text,amount)=>el('div',{className:'line'},text,el('b',{textContent:sgn(amount)}));
+  function calculate(){
+    const td=today(),m=td.slice(0,7),days=lastDay(m)-Number(td.slice(-2))+1;
+    const balance=leftOf(m),unpaid=px('bills').filter(b=>!billPaid(b,m)),reserved=sum(unpaid);
+    data.replaceChildren(mute(monName(m)),row('Kaiyila meedhi',balance),row('Katta vendiya bills ('+unpaid.length+')',-reserved));
+    if(!input.validity.valid||Number(input.value)>=1e12){
+      out.replaceChildren(el('p',{className:'err',textContent:'Sariyana amount podunga (e.g. 150.50).'}));return;
+    }
+    const paise=Math.round(balance*100)-Math.round(reserved*100)-Math.round(Number(input.value)*100);
+    out.classList.toggle('low',paise<0);
+    out.replaceChildren(paise<0?'Patraakkurai':'Bills, selavu poga meedhi',el('strong',{textContent:inr(Math.abs(paise)/100)}),
+      mute(paise<0?'Indha amount innum thevai.':inr(Math.floor(paise/days)/100)+' / naal · inaiku serthu '+days+' naal'));
+  }
+  input.oninput=calculate;
+  body.append(data,label,out,mute('Idhu oru kanakku mattum. Selavu save aagaadhu.'));
+  calculate();
+}
+/* Read locally, let the owner check every row, then append only the selected expenses. */
+function uploadExpenses(){
+  const pane=panel('Upload expenses'),{body,d}=pane,controller=new AbortController();
+  const file=el('input',{type:'file',hidden:true,accept:'.pdf,.xlsx,.xls,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel'});
+  d.append(file);
+  d.addEventListener('close',()=>controller.abort());
+  const show=msg=>{
+    body.className='panel-body';
+    body.replaceChildren(el('div',{className:'intro'},
+      el('div',{className:'file-graphic',ariaHidden:'true'},el('span',null,'PDF'),el('span',null,'XLSX')),
+      el('b',null,'PDF or Excel'),mute('.pdf  ·  .xlsx  ·  .xls')),
+      el('p',{className:'hint'},'Use a list with Date, Description and Amount or Debit. Check the expenses and total before adding them to '+profile.name+'’s account.'),
+      el('p',{className:'hint'},'Files are read on this device. Clear scans and English headings work best.'),
+      ...(msg?[el('p',{className:'err',role:'alert',textContent:msg})]:[]),
+      el('button',{className:'pri',type:'button',textContent:'Choose file',onclick:()=>file.click()}));
+  };
+  function progress(msg){
+    body.replaceChildren(el('p',{className:'mute',role:'status',textContent:msg}));
+  }
+  function password(submit,retry){
+    if(!d.open)return;
+    const [label,input]=field('PDF password',{id:'pdf-pass',type:'password',autocomplete:'off'});
+    const f=el('form',{className:'edit-doc'},label,el('button',{className:'pri',type:'submit',textContent:'Open PDF'}));
+    if(retry)f.prepend(el('p',{className:'err',role:'alert',textContent:'Incorrect password. Please try again.'}));
+    f.onsubmit=ev=>{ev.preventDefault();const value=input.value;input.value='';progress('Opening PDF…');submit(value)};
+    body.replaceChildren(f);input.focus();
+  }
+  file.onchange=async()=>{
+    const doc=file.files[0];file.value='';if(!doc)return;
+    progress('Reading '+doc.name+'…');
+    try{
+      const result=await ExpenseReader.read(doc,{today:today(),progress,password,signal:controller.signal});
+      if(!d.open)return;
+      if(!result.rows.length){show('No expenses found. Check for a readable expense list or a debit column.');return}
+      reviewExpenses(pane,doc.name,result);
+    }catch(err){
+      if(!d.open)return;
+      const known=/^(Please choose|Choose a|This file|Unable to read|Reader unavailable|Open the hosted)/;
+      show(known.test(err?.message)?err.message:'Unable to read this file. Try a clearer PDF or an unlocked Excel workbook.');
+    }
+  };
+  show();
+}
+function reviewExpenses({body,d,close},name,{rows,skipped}){
+  d.querySelector('h2').textContent='Review expenses';
+  body.classList.add('review');
+  const cats=allCats(),td=today(),target=store;
+  const norm=s=>String(s||'').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu,'');
+  const valid=r=>okDate(r.date)&&r.date<=today()&&okNum(r.amount);
+  const key=r=>[r.date,Math.round(r.amount*100),norm(r.note)].join('|');
+  const ledger=()=>new Set(Object.keys(months).flatMap(m=>entries(m).map(key)));
+  const saved=ledger(),seen=new Set();
+  function category(r){
+    return cats.find(c=>norm(c.n)===norm(r.category))?.id||guessCat(r.note);
+  }
+  for(const r of rows){
+    r.missing=!r.date&&!r.invalid;
+    if(r.missing)r.date=td;
+    r.cat=category(r);
+    const pay=(r.payment||r.note).toLowerCase();
+    r.pay=/\b(?:upi|gpay|phonepe|paytm)\b/.test(pay)?'upi':/\b(?:card|visa|mastercard)\b/.test(pay)?'card':/\b(?:bank|neft|imps|rtgs)\b/.test(pay)?'bank':/\bcash\b/.test(pay)?'cash':'';
+    r.duplicate=saved.has(key(r))||seen.has(key(r));
+    seen.add(key(r));
+    r.checked=valid(r)&&!r.duplicate&&!r.ambiguous;
+  }
+  const total=el('strong'),selected=el('small');
+  const summary=el('div',{className:'summary',ariaLive:'polite'},el('small',{className:'doc-name',textContent:name}),total,selected);
+  const list=el('div',{className:'docs',tabIndex:0,ariaLabel:'Expenses in document'});
+  const add=el('button',{className:'pri',type:'button'}),err=el('p',{className:'err',role:'alert',hidden:true});
+  const clear=el('button',{className:'sm',type:'button'});
+  const message=m=>{err.textContent=m;err.hidden=!m};
+  function refresh(){
+    const chosen=rows.filter(r=>r.checked);
+    total.textContent=inr(sum(chosen));
+    selected.textContent=chosen.length+' of '+rows.length+' selected · '+profile.name;
+    add.textContent='Add '+chosen.length+' expense'+(chosen.length===1?'':'s');
+    add.disabled=!chosen.length||!!editingRow;
+    clear.textContent=chosen.length?'Clear':'Select new';
+    clear.disabled=!!editingRow||!chosen.length&&!rows.some(r=>valid(r)&&!r.duplicate&&!r.ambiguous);
+    message('');
+  }
+  function redraw(r){
+    const box=el('input',{type:'checkbox',checked:r.checked,disabled:!valid(r),ariaLabel:'Include '+r.note});
+    box.onchange=()=>{r.checked=box.checked;refresh()};
+    const sub=[valid(r)?r.date.split('-').reverse().join('/'):'Check date',r.time,payName(r.pay).replace(/^\S+ /,'')].filter(Boolean).join(' · ');
+    const detail=el('span',null,el('b',{textContent:r.note}),el('small',{textContent:sub}));
+    if(!valid(r))detail.append(tag('Edit date or amount','bad'));
+    if(r.duplicate)detail.append(tag('Possible duplicate'));
+    if(r.ambiguous)detail.append(tag('Possible credit'));
+    if(r.missing||r.assumed)detail.append(tag(r.missing?'Date added':'Check year'));
+    const edit=el('button',{type:'button',textContent:'Edit',ariaLabel:'Edit '+r.note});
+    const info=el('div',{className:'doc-info'},el('label',null,box,detail,el('b',{textContent:inr(r.amount)})),edit);
+    edit.onclick=()=>editRow(r);
+    r.node.replaceChildren(info);
+  }
+  let editingRow=null;
+  function editRow(r){
+    if(editingRow)redraw(editingRow);
+    editingRow=r;
+    add.disabled=true;clear.disabled=true;
+    const [nl,n]=field('Description',{id:'doc-note',value:r.note,maxLength:120,required:true});
+    const [al,a]=money('Amount (₹)','doc-amt',r.amount);a.step='0.01';a.min='0.01';a.required=true;
+    const [dl,dt]=field('Date',{id:'doc-date',value:r.date,type:'date',max:today(),required:true});
+    const [tl,t]=field('Time',{id:'doc-time',type:'time',value:r.time||''});
+    const [cl,c]=pick('Category','doc-cat',catOpts(),r.cat);
+    const [pl,p]=pick('Payment','doc-pay',[['','Unknown'],...PAYS],r.pay);
+    const cancel=el('button',{type:'button',textContent:'Cancel',onclick:()=>{editingRow=null;redraw(r);refresh()}});
+    const f=el('form',{className:'edit-doc'},mute(r.source),nl,al,el('div',{className:'two'},dl,tl),cl,pl,
+        el('div',{className:'two'},cancel,el('button',{type:'submit',textContent:'Done'})));
+    f.onsubmit=e=>{
+      e.preventDefault();
+      if(!n.value.trim()||!okNum(a.valueAsNumber)){message('Check the description and amount.');return}
+      const before=key(r),wasValid=valid(r);
+      Object.assign(r,{note:n.value.trim(),date:dt.value,amount:r2(a.valueAsNumber),cat:c.value,pay:p.value,time:t.value,missing:false,assumed:false});
+      r.duplicate=saved.has(key(r))||rows.some(x=>x!==r&&key(x)===key(r));
+      if(key(r)!==before)r.checked=(r.checked||!wasValid)&&valid(r)&&!r.duplicate&&!r.ambiguous;
+      editingRow=null;redraw(r);refresh();
+    };
+    r.node.replaceChildren(f);r.node.scrollIntoView({block:'nearest'});n.focus({preventScroll:true});
+  }
+  for(const r of rows){r.node=el('div',{className:'doc-row'});redraw(r);list.append(r.node)}
+  clear.onclick=()=>{
+    const select=!rows.some(r=>r.checked);
+    for(const r of rows){r.checked=select&&valid(r)&&!r.duplicate&&!r.ambiguous;redraw(r)}
+    editingRow=null;refresh();
+  };
+  const notices=[];
+  if(rows.some(r=>r.scan))notices.push('Scan detected. Check amounts and dates.');
+  if(rows.some(r=>r.missing))notices.push('Missing dates use today.');
+  if(rows.some(r=>r.duplicate))notices.push('Possible duplicates start unchecked.');
+  if(rows.some(r=>r.ambiguous))notices.push('Positive amounts may be credits.');
+  if(skipped)notices.push(skipped+' unclear row(s) skipped.');
+  const controls=el('div',{className:'row doc-controls'},el('b',null,'Expenses'),clear);
+  body.replaceChildren(summary,...(notices.length?[el('p',{className:'hint',textContent:notices.join(' ')})]:[]),controls,list,err,add);
+  refresh();
+  let busy=false;
+  d.oncancel=e=>{if(busy)e.preventDefault()};
+  add.onclick=async()=>{
+    if(busy||!d.open||target!==store)return;
+    if(editingRow){message('Finish editing the open row first.');return}
+    const chosen=rows.filter(r=>r.checked);
+    if(!chosen.length||chosen.some(r=>!valid(r))){message('Check the selected entries.');return}
+    const latest=ledger();
+    const changed=chosen.filter(r=>latest.has(key(r))&&!saved.has(key(r)));
+    if(changed.length){
+      for(const r of changed){r.checked=false;r.duplicate=true;saved.add(key(r));redraw(r)}
+      refresh();message('Another tab saved matching expenses. Please check your selection.');return;
+    }
+    const groups={};
+    for(const r of chosen){
+      const m=r.date.slice(0,7);
+      (groups[m]??={})[newId()]={amount:r.amount,date:r.date,time:r.time||nowT(),note:r.note,cat:r.cat,pay:r.pay,type:'out'};
+    }
+    busy=true;close.disabled=add.disabled=clear.disabled=true;list.inert=true;add.textContent='Adding…';
+    try{
+      await target.importExpenses(groups);
+      if(!d.open||target!==store)return;
+      d.close();flash=chosen.length+' expense'+(chosen.length===1?'':'s')+' added · '+inr(sum(chosen));render();
+    }catch{
+      busy=false;close.disabled=clear.disabled=false;list.inert=false;refresh();
+      message('Could not finish saving. Check the account and available storage before retrying.');
+    }
+  };
+}
+
+function settingsCards(){
+  const[l1,e]=field('Emoji',{id:'ce',maxLength:8,placeholder:'🐶'}),[l2,n]=field('Peyar',{id:'cn',maxLength:24,placeholder:'Pet'});
+  const file=el('input',{type:'file',accept:'.json,application/json',hidden:true,onchange:()=>{if(file.files[0])restore(file.files[0])}});
+  return[
+    themeCard(),
+    el('section',{className:'card'},titleAction('Backup','Upload expenses','upload',uploadExpenses),mute('Phone maathinaalum, browser data azhinjaalum kanakku thirumba kedaikka backup file ah Drive / WhatsApp la vechikonga.'),
+      el('div',{className:'chips'},el('button',{type:'button',textContent:'⬇ Backup edu',onclick:backup}),el('button',{type:'button',textContent:'⬆ Restore pannu',onclick:()=>file.click()}),el('button',{type:'button',textContent:'📊 Ella entry Excel (CSV)',onclick:()=>downloadCsv(Object.keys(months).sort().flatMap(all),'selavu-all.csv')})),file),
+    form('Pudhu category','',[...px('cats').map(c=>el('div',{className:'row'},el('b',{textContent:`${c.e} ${c.n}`}),sure('Delete',()=>act(()=>saveX('cats',px('cats').filter(x=>x.id!==c.id)),'Category delete aachu')))),el('div',{className:'two'},l1,l2)],'Category serthuko',async err=>{
+      const name=n.value.trim();if(!name){err.textContent='Peyar podunga.';return}
+      if(allCats().some(c=>c.n.toLowerCase()===name.toLowerCase())){err.textContent='Idhu already irukku.';return}
+      if(await guard(()=>saveX('cats',[...px('cats'),{id:'c'+newId(),n:name,e:e.value.trim()||'🏷️'}]),err)){flash='Category save aachu';document.activeElement?.blur();render()}}),
+    pinCard()];
+}
+function toast(){
+  if(flash!=='Delete aachu')undo=null;
+  const u=undo,t=el('div',{className:'toast',role:'status'},el('span',{textContent:flash}),u&&el('button',{type:'button',className:'sm',textContent:'Undo',onclick:()=>{undo=null;const{id,...e}=u;act(()=>store.put(e.date.slice(0,7),id,{...e,gone:false}),'Thirumba vandhuduchu')}}));
+  const mine=flash;clearTimeout(toastT);toastT=setTimeout(()=>{t.remove();if(flash===mine){flash='';undo=null}},6000);
+  return t;
+}
+/* ================= end of v5 features ================= */
+function budgetEditor(m){
+  const[l,i]=field('Amount (₹)',{id:'bamt',type:'number',inputMode:'decimal',min:0,step:'any',className:'big'});
+  const err=el('p',{className:'err',role:'alert'});
+  const apply=async add=>{
+    const v=Number(i.value);
+    if(i.value===''||!(v>=0)||(add&&!v)){err.textContent='Amount podunga.';return}
+    if(await guard(()=>setBudget(m,add?(budget(m)??0)+v:v),err)){budgetOpen=null;flash=add?`${inr(v)} serthachu`:'Maasa amount maathiyachu';document.activeElement?.blur();render()}
+  };
+  const f=el('form',{className:'card',noValidate:true},el('h2',{textContent:`${monName(m)} amount`}),el('p',{className:'mute',textContent:`Ippo: ${budget(m)==null?'set pannala':inr(budget(m))}`}),l,err,
+    el('div',{className:'two'},el('button',{type:'button',textContent:'+ Panam serthuko',onclick:()=>apply(true)}),el('button',{type:'submit',className:'pri',textContent:'Idha set pannu'})),
+    el('button',{type:'button',textContent:'Cancel',onclick:()=>{budgetOpen=null;render()}}));
+  f.onsubmit=ev=>{ev.preventDefault();apply(false)};
+  return f;
+}
+function newMonthView(m){
+  const prev=budget(m);
+  const[l,i]=field(`${monName(m)} ku kaiyila evlo irukku? (₹)`,{id:'newm',type:'number',inputMode:'decimal',min:0,step:'any',className:'big'});
+  const done=async(v,err)=>{if(await guard(()=>setBudget(m,v),err)){flash=`${monName(m)} amount save aachu`;document.activeElement?.blur();render()}};
+  const f=form('Pudhu maasam!','',[l],'Start pannu',async err=>{
+    if(i.value===''||!(Number(i.value)>=0)){err.textContent='Amount podunga.';return}
+    await done(Number(i.value),err);
+  });
+  if(prev!=null)f.append(el('button',{type:'button',textContent:`Pona maasam amount ae (${inr(prev)})`,onclick:()=>done(prev)}));
+  const pm=shiftMonth(m,-1),rest=budget(pm)!=null?leftOf(pm):0;
+  if(prev!=null&&rest>0)f.append(el('button',{type:'button',textContent:`Pona amount + meedhi (${inr(r2(prev+rest))})`,onclick:()=>done(r2(prev+rest))}));
+  return[mascot('md'),el('h1',{textContent:`Vanakkam, ${profile.name}`}),f,flash&&toast()];
+}
+const QUOTES=[
+  [4,'☀️ Kaalai vanakkam',['Inaiku selavu ah plan pannunga, maasam kadaisila sirippinga.','Kaalaila oru nalla mudivu: thevaiyaanadhu mattum vaanguvom.','Chinna semippu dhaan periya nambikkai.','Pudhu naal, pudhu kanakku. Nalla aarambinga!']],
+  [12,'🌤️ Madhiya vanakkam',['Saapteengala? Saapadu selavu ah marakkama ezhudhunga.','Vaanguradhukku munnadi oru nimisham yosinga.','Sillarai selavu dhaan sollaama periya thogai aagum.','Paadhi naal mudinjadhu. Kanakku sariyaa irukka?']],
+  [18,'🌙 Iravu vanakkam',['Thoongaradhukku munnadi inaiku selavu ah serthudunga.','Inaiku semicha panam, naalaikku thairiyam.','Kanakku therinja kavalai korayum.','Nalla oivu edunga. Naalaikku innum nalla pannalam.']]];
+function quoteCard(){
+  const d=new Date(),h=d.getHours(),q=h>=4&&h<12?QUOTES[0]:h>=12&&h<18?QUOTES[1]:QUOTES[2];
+  const phase=q===QUOTES[0]?'hills':q===QUOTES[1]?'sun':'moon';
+  return el('section',{className:'quote'},horizon(phase),
+    el('b',null,icon(phase),q[1].split(' ').slice(1).join(' ')),
+    el('p',{textContent:q[2][d.getDate()%q[2].length]}));
+}
+function deleteCard(){
+  const nm=profile.name;
+  const[l,i]=field(`Confirm panna "${nm}" nu type pannunga`,{id:'delname',maxLength:40,autocomplete:'off'});
+  const f=form(`"${nm}" account ah delete panna`,`Indha peyar oda amount, ella selavu um nirandharama azhiyum. Thirumba kedaikaadhu. Indha number la vera accounts appadiye irukkum. Venum na mudhalla PDF download pannikonga.`,[l],'Nirandharama delete pannu',async err=>{
+    if(i.value.trim().toLowerCase()!==nm.toLowerCase()){err.textContent='Peyar sariyaa illa.';return}
+    const target=store,id=acctId,mob=sess.get();if(stop){stop();stop=null}
+    if(await guard(async()=>{await target.remove();await saveIdx(mob,accts.filter(x=>x.id!==id))},err)){
+      sput('sk_acct_'+mob,null);const rest=accts;close();acctId=null;
+      if(rest.length===1)openAcct(mob,rest[0].id);else render();
+    }else err.textContent='Delete mudiyala. Page ah reload panni thirumba try pannunga.';
+  });
+  f.querySelector('button[type=submit]').className='danger';
+  return f;
+}
+/* Keep deleting one account separate from removing an entire mobile number. */
+function phoneDeleteCard(){
+  const mobile=profile.mobile;
+  const text=el('p',{className:'mute'},'Remove ',el('b',null,mobile),' and all accounts linked to this number. Other numbers stay unchanged.');
+  const button=el('button',{type:'button',className:'danger',id:'delete-phone',ariaHasPopup:'dialog',
+    textContent:'Delete phone number',onclick:()=>confirmPhoneDelete(mobile)});
+  return el('section',{className:'card phone-delete'},el('h2',null,icon('phone'),'Delete phone number'),text,button);
+}
+async function linkedAccounts(mobile){
+  if(!mobileOK(mobile)||sess.get()!==mobile)throw new Error('Account changed');
+  const cloud=!!(db&&uid),list=await loadIdx(mobile);
+  const prefix=(cloud?'a':'sk_a_')+mobile+'_';
+  const legacy=cloud?['m'+mobile,'profile']:['sk_data_'+mobile,'sk_data'];
+  const keys=new Set(legacy);
+  for(const a of list){
+    if(!a.key.startsWith(prefix)&&!legacy.includes(a.key))throw new Error('Mismatched account key');
+    keys.add(a.key);
+  }
+  // Include saved profiles from older versions even if the list no longer references them.
+  if(!cloud)for(const key of Object.keys(localStorage))if(key.startsWith(prefix))keys.add(key);
+  const records=[];
+  for(const key of [...keys].sort()){
+    const indexed=list.find(a=>a.key===key);
+    let p;
+    if(cloud){
+      const snapshot=await db.doc('data/users/'+uid+'/'+key).get();
+      if(snapshot.exists)p=snapshot.data();
+    }else{
+      const data=localStorage.getItem(key);
+      if(data!=null)p=JSON.parse(data)?.profile;
+    }
+    if(legacy.includes(key)&&p?.mobile!==mobile){
+      if(indexed&&p)throw new Error('Mismatched legacy account');
+      continue;
+    }
+    if(p?.mobile&&p.mobile!==mobile)throw new Error('Mismatched account');
+    records.push({key,name:p?.name||indexed?.name||'Account',pin:p?.pin||null});
+  }
+  if(!records.some(r=>r.key===curEntry()?.key))throw new Error('Missing active account');
+  return records;
+}
+async function confirmPhoneDelete(mobile){
+  const {d,body,close:exit}=panel('Delete phone number');
+  const mine=opened;
+  body.append(mute('Checking linked accounts…'));
+  let records;
+  try{records=await linkedAccounts(mobile)}
+  catch{body.replaceChildren(mute('Could not check the linked accounts. Reload the wallet and try again.'));return}
+  if(!d.open||mine!==opened)return;
+  const warning=el('div',{className:'remove-warning'},
+    el('b',null,mobile+' · '+records.length+(records.length===1?' account':' accounts')),
+    el('p',null,records.map(r=>r.name).join(' · ')));
+  const explanation=el('p',{className:'hint'},'All linked accounts, expenses, income, bills and savings will be permanently deleted. Back up each account first if needed. This cannot be undone.');
+  const [label,number]=field('Re-enter the mobile number',{id:'confirm-number',type:'tel',inputMode:'numeric',maxLength:10,autocomplete:'off',placeholder:'10-digit mobile number'});
+  const locks=records.filter(r=>r.pin).map((r,n)=>{
+    const [label,input]=field('PIN for '+r.name,{id:'confirm-pin-'+n,type:'password',maxLength:4,inputMode:'numeric',autocomplete:'off'});
+    return {label,input,pin:r.pin};
+  });
+  const cancel=el('button',{type:'button',textContent:'Cancel',onclick:()=>d.close()});
+  const remove=el('button',{type:'submit',id:'remove-number',className:'danger',textContent:'Delete permanently'});
+  const error=el('p',{className:'err',role:'alert'});
+  const f=el('form',{className:'phone-confirm',noValidate:true},label,...locks.map(x=>x.label),error,remove,cancel);
+  body.replaceChildren(warning,explanation,f);
+  let busy=false;
+  d.oncancel=e=>{if(busy)e.preventDefault()};
+  f.onsubmit=async ev=>{
+    ev.preventDefault();
+    if(busy||!d.open||mine!==opened)return;
+    error.textContent='';
+    if(number.value.trim()!==mobile){
+      error.textContent='Mobile number does not match. Nothing was deleted.';number.focus();return;
+    }
+    if(locks.length&&Date.now()<waitTill){
+      error.textContent='Try again in '+Math.ceil((waitTill-Date.now())/1000)+' seconds.';return;
+    }
+    let deleting=false;
+    busy=exit.disabled=cancel.disabled=remove.disabled=true;
+    try{
+      for(const {input,pin} of locks){
+        if(!/^\d{4}$/.test(input.value)||await hash(pin.salt,input.value)!==pin.hash){
+          if(++tries%5===0)waitTill=Date.now()+30000;
+          error.textContent='Incorrect PIN. Nothing was deleted.';input.value='';input.focus();return;
+        }
+      }
+      const latest=await linkedAccounts(mobile);
+      if(mine!==opened||!d.open||sess.get()!==mobile)return;
+      if(JSON.stringify(latest)!==JSON.stringify(records)){
+        error.textContent='Accounts changed. Close this window and check the list again.';return;
+      }
+      deleting=true;remove.textContent='Deleting…';
+      if(db&&uid){
+        for(const r of records)await makeStore(r).remove();
+        await db.doc('data/users/'+uid+'/idx'+mobile).delete();
+      }else{
+        for(const r of records)localStorage.removeItem(r.key);
+        localStorage.removeItem('sk_idx_'+mobile);
+      }
+      sput('sk_acct_'+mobile,null);
+      d.close();logout();scrollTo(0,0);
+      flash='Phone number and linked accounts deleted.';
+      app.append(toast());
+    }catch{
+      error.textContent=deleting?'Deletion could not finish. Reload and check the remaining accounts.':'Unable to confirm the accounts. Nothing was deleted.';
+    }finally{
+      busy=exit.disabled=cancel.disabled=remove.disabled=false;
+      remove.textContent='Delete permanently';
+    }
+  };
+}
+
+function weekCard(){
+  const days=[...Array(7)].map((_,k)=>{const d=new Date();d.setDate(d.getDate()-6+k);const key=`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;return{d,total:sum(entries(key.slice(0,7)).filter(e=>e.date===key))}});
+  const max=Math.max(1,...days.map(x=>x.total));
+  return el('section',{className:'card'},el('h2',null,icon('report'),'Kadaisi 7 naal'),el('div',{className:'week'},...days.map(x=>{const bar=el('i');bar.style.height=Math.round(x.total/max*70)+'px';return el('div',{title:inr(x.total),ariaLabel:`${x.d.toLocaleDateString('en-IN')} ${inr(x.total)}`},el('span',{textContent:x.total?Math.round(x.total).toLocaleString('en-IN',{notation:'compact'}):'',style:'display:block'}),bar,x.d.toLocaleDateString('en-IN',{weekday:'narrow'}))})));
+}
+async function guard(fn,errEl){try{await fn();return true}catch(e){const msg=e&&e.code==='quota_exceeded'?'Storage full aagiduchu. Pazhaya entries ah download panni delete pannunga.':'Save aagala. Konjam kazhichu thirumba try pannunga.';if(errEl)errEl.textContent=msg;else{flash=msg;render()}return false}}
+
+function form(title,sub,fields,label,onSubmit){
+  const err=el('p',{className:'err',role:'alert'});
+  const f=el('form',{className:'card',noValidate:true},el('h2',{textContent:title}),sub&&el('p',{className:'mute',textContent:sub}),...fields,err,el('button',{className:'pri',type:'submit',textContent:label}));
+  f.onsubmit=ev=>{ev.preventDefault();err.textContent='';onSubmit(err)};
+  return f;
+}
+function field(label,props){const i=el('input',props);return[el('label',{htmlFor:props.id},label,i),i]}
+
+const PIG=`<svg viewBox="0 0 200 200" role="img" aria-label="Selavu pig">
+  <defs>
+    <radialGradient id="blush" cx=".38" cy=".2" r=".85">
+      <stop stop-color="#ffbed2"/><stop offset=".6" stop-color="#ff92ba"/><stop offset=".91" stop-color="#fd669a"/><stop offset="1" stop-color="#dc4682"/>
+    </radialGradient>
+    <linearGradient id="coin-colour" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#fff6ad"/><stop offset=".6" stop-color="#ffce54"/><stop offset="1" stop-color="#ffa624"/></linearGradient>
+    <linearGradient id="snout" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ff91b7"/><stop offset="1" stop-color="#f85089"/></linearGradient>
+  </defs>
+  <g class="coin"><circle cx="100" cy="30" r="20" fill="url(#coin-colour)" stroke="#e29a00" stroke-width="3.6"/><text x="100" y="39" text-anchor="middle" font-size="26" font-weight="800" fill="#a85f00" font-family="sans-serif">₹</text></g><path class="tail" d="M28 114c-20-6-22 14-9 14s7-13-5-12" fill="none" stroke="#ff7fb0" stroke-width="8" stroke-linecap="round"/><rect x="54" y="146" width="28" height="32" rx="13" fill="#ff7fb0"/><rect x="118" y="146" width="28" height="32" rx="13" fill="#ff7fb0"/><path class="ear" d="M62 70 L58 36 L94 56 Z" fill="#ff5c9b" stroke="#ff5c9b" stroke-width="9" stroke-linejoin="round"/><path class="ear" d="M138 70 L142 36 L106 56 Z" fill="#ff5c9b" stroke="#ff5c9b" stroke-width="9" stroke-linejoin="round"/><ellipse cx="100" cy="112" rx="78" ry="62" fill="url(#blush)"/><ellipse cx="78" cy="84" rx="23" ry="7" transform="rotate(-17 78 84)" fill="#fff" opacity=".26"/><rect x="80" y="62" width="40" height="9" rx="4.5" fill="#7a1f4d"/><g class="eyes"><ellipse cx="70" cy="102" rx="9" ry="12" fill="#2a1038"/><circle cx="73" cy="97" r="3.6" fill="#fff"/><ellipse cx="130" cy="102" rx="9" ry="12" fill="#2a1038"/><circle cx="133" cy="97" r="3.6" fill="#fff"/></g><circle cx="50" cy="124" r="11" fill="#ff5c9b" opacity=".6"/><circle cx="150" cy="124" r="11" fill="#ff5c9b" opacity=".6"/><ellipse cx="100" cy="126" rx="26" ry="18" fill="url(#snout)" stroke="#ffc6d6" stroke-opacity=".42" stroke-width="1.5"/><ellipse cx="91" cy="126" rx="4.5" ry="7" fill="#9b2a62"/><ellipse cx="109" cy="126" rx="4.5" ry="7" fill="#9b2a62"/><path d="M84 152 Q100 166 116 152" fill="none" stroke="#7a1f4d" stroke-width="5" stroke-linecap="round"/></svg>`;
+function mascot(size){
+  const prefix=(size||'base')+'-';
+  const svg=PIG.replaceAll('id="','id="'+prefix).replaceAll('url(#','url(#'+prefix);
+  return el('div',{className:'mascot '+(size||''),innerHTML:svg});
+}
+function brand(){
+  return el('div',{className:'brand'},el('div',{className:'brand-art'},orbit(),mascot('lg')),
+    el('h1',null,'Selavu ',el('span',null,'Kanakku')),
+    el('p',{className:'mute'},icon('star'),'Unga selavu nanban',icon('star')));
+}
+function countStrong(v){
+  const s=el('strong'),fmt=x=>(x<0?'−':'')+inr(Math.abs(x));
+  s.textContent=fmt(v);
+  s.style.setProperty('--digits',Math.max(7,fmt(v).length));
+  if(!matchMedia('(prefers-reduced-motion:reduce)').matches&&v!==0){const t0=performance.now();const step=t=>{const k=Math.min(1,(t-t0)/800);s.textContent=k<1?fmt(Math.round(v*(1-Math.pow(1-k,3)))):fmt(v);if(k<1)requestAnimationFrame(step)};requestAnimationFrame(step)}
+  return s;
+}
+function burst(){
+  if(matchMedia('(prefers-reduced-motion:reduce)').matches)return;
+  const w=el('div',{className:'burst',ariaHidden:'true'});
+  for(let i=0;i<16;i++){const c=el('i',{textContent:'₹'});c.style.left=Math.random()*94+'%';c.style.animationDelay=Math.random()*.35+'s';c.style.setProperty('--r',Math.round(Math.random()*720-360)+'deg');c.style.scale=(.7+Math.random()*.7).toFixed(2);w.append(c)}
+  document.body.append(w);setTimeout(()=>w.remove(),2300);
+}
+/* This is an on-screen challenge only. It does not send SMS or verify phone ownership.
+   A tab stores only the previous challenge during reload. It never opens an account. */
+const mobileOK=value=>/^[6-9]\d{9}$/.test(value);
+const pendingKey='sk_otp_pending';
+let challenge=null;
+function resetChallenge(){
+  challenge=null;
+  try{sessionStorage.removeItem(pendingKey)}catch{}
+}
+function newCode(previous,attempt){
+  const values=new Uint32Array(1),span=900000,limit=Math.floor(2**32/span)*span;
+  for(;;){
+    crypto.getRandomValues(values);
+    if(values[0]>=limit)continue;
+    const code=String(100000+values[0]%span);
+    if(code!==previous&&code!==attempt)return code;
+  }
+}
+function showChallenge(mobile,previous='',retry=false,attempt=''){
+  const code=newCode(previous,attempt);
+  challenge={mobile,code,retry};
+  try{sessionStorage.setItem(pendingKey,JSON.stringify({mobile,previous:code}))}catch{}
+  render();scrollTo(0,0);
+}
+function resumeChallenge(){
+  let last;
+  try{last=JSON.parse(sessionStorage.getItem(pendingKey))}catch{}
+  if(!mobileOK(last?.mobile)||!/^\d{6}$/.test(last.previous)){
+    resetChallenge();render();return;
+  }
+  showChallenge(last.mobile,last.previous,!!last.retry,last.attempt);
+}
+function loginView(){
+  if(challenge)return verifyView(challenge);
+  const [label,input]=field('Mobile number (10 digits)',{id:'mob',type:'tel',inputMode:'numeric',maxLength:10,autocomplete:'tel-national',placeholder:'Mobile number'});
+  label.append(el('span',{className:'phone-field'},icon('phone'),input));
+  const f=form('Login','',[label],'Send OTP',err=>{
+    const number=input.value.trim();
+    if(!mobileOK(number)){err.textContent='Sariyana 10 digit mobile number podunga.';return}
+    input.blur();showChallenge(number);
+  });
+  f.classList.add('login-card');
+  const send=f.querySelector('[type=submit]'),err=f.querySelector('.err');
+  send.id='send-otp';send.append(icon('next'));
+  function check(){
+    const value=input.value.trim();
+    send.hidden=!mobileOK(value);
+    err.textContent=value.length>=10&&send.hidden?'Sariyana 10 digit mobile number podunga.':'';
+  }
+  input.oninput=input.onchange=check;check();
+  const hint=el('p',{className:'mute login-info'},icon('info'),'Oru number la 5 per vara thani thani account create pannalam. OTP screen la varum. SMS varaadhu.');
+  return [brand(),f,hint];
+}
+function verifyView(current){
+  const {mobile,code,retry}=current;
+  const info=el('div',{className:'otp-box'},el('span',null,'On-screen OTP'),
+    el('output',{id:'otp-code',textContent:code,ariaLabel:'Your code '+code.split('').join(' ')}),
+    el('small',null,'Demo only · No SMS'));
+  const [label,input]=field('Enter 6-digit OTP',{id:'otp',inputMode:'numeric',type:'text',maxLength:6,
+    placeholder:'• • • • • •',autocomplete:'off',spellcheck:false});
+  input.oninput=()=>{input.value=input.value.replace(/\D/g,'').slice(0,6)};
+  const change=el('button',{type:'button',className:'sm',textContent:'Change',ariaLabel:'Change mobile number',onclick:()=>{
+    resetChallenge();render();document.getElementById('mob')?.focus();
+  }});
+  const row=el('div',{className:'row otp-number'},el('span',null,icon('phone'),mobile),change);
+  const notice=retry?el('p',{className:'err otp-error',role:'alert'},'Incorrect OTP. Please enter the new code below.'):null;
+  const f=form('Verify OTP','',[row,notice,info,label],'Verify & Continue',err=>{
+    if(challenge!==current||!f.isConnected)return;
+    if(!input.value){err.textContent='Enter the 6-digit OTP.';input.focus();return}
+    const attempt=input.value;
+    if(attempt!==code){
+      challenge=null;input.value='';input.disabled=true;submit.disabled=true;change.disabled=true;
+      info.querySelector('output').textContent='••••••';
+      try{
+        sessionStorage.setItem(pendingKey,JSON.stringify({mobile,previous:code,attempt,retry:true}));
+        location.reload();
+      }catch{showChallenge(mobile,code,true,attempt)}
+      return;
+    }
+    submit.disabled=true;input.blur();resetChallenge();
+    sess.set(mobile);open(mobile);scrollTo(0,0);
+  });
+  f.classList.add('login-card','otp-card');
+  const submit=f.querySelector('[type=submit]');submit.id='verify-otp';
+  submit.append(icon('next'));
+  return [brand(),f];
+}
+function setupView(mobile){
+  const e0=curEntry();
+  const[l1,n]=field('Unga peyar',{id:'nm',maxLength:40,value:e0?e0.name:''});
+  const[l2,a]=field('Indha maasam kaiyila irukkura amount (₹)',{id:'bud',type:'number',inputMode:'decimal',min:0,step:'any'});
+  return[mascot('md'),el('h1',{textContent:e0?`Vanakkam, ${e0.name}!`:'Vanakkam!'}),el('p',{className:'mute',textContent:`Number: ${mobile}`}),
+    el('button',{type:'button',textContent:'Vera number podu',onclick:logout}),
+    ...(e0&&accts.length>1?[el('button',{type:'button',textContent:'Vera account paaru',onclick:showChooser})]:[]),
+    form(e0?'Amount podunga':'Mudhal thadava mattum','Idha oru dhadava dhaan kekkum. Appuram Account la maathikalam.',[l1,l2],'Start pannu',async err=>{
+    const amt=Number(a.value),name=n.value.trim();
+    if(!name){err.textContent='Peyar podunga.';return}
+    if(a.value===''||!(amt>=0)){err.textContent='Amount podunga.';return}
+    if(accts.some(x=>x.id!==acctId&&x.name.toLowerCase()===name.toLowerCase())){err.textContent='Indha peyar la already account irukku.';return}
+    const p={mobile,name,budgets:{[today().slice(0,7)]:amt}};
+    let id=acctId,e=e0;
+    const ok=await guard(async()=>{
+      if(!e){id='a'+Date.now().toString(36);e={id,name,key:newKey(mobile,id)};await saveIdx(mobile,[...accts,e])}
+      else if(e.name!==name)await saveIdx(mobile,accts.map(x=>x.id===id?{...x,name}:x));
+      await(e0?store:makeStore(e)).saveProfile(p);
+    },err);
+    if(ok){if(!e0)openAcct(mobile,id);else{profile=p;render()}}
+  })];
+}
+function balanceCard(m){
+  const cur=today().slice(0,7),b=budget(m),spent=sum(entries(m)),td=sum(entries(cur).filter(e=>e.date===today()));
+  const inc=income(m),adj=adjust(m),got=r2((b||0)+inc),left=b==null?null:leftOf(m);
+  const edit=el('button',{className:'sm',type:'button',onclick:()=>{budgetOpen=m;flash='';render();document.getElementById('bamt')?.scrollIntoView({block:'center'})}},icon('edit'),'Amount maathu');
+  const head=el('div',null,el('span',{textContent:b==null?`${monName(m)} selavu`:`${monName(m)}: kaiyila meedhi`}),countStrong(b==null?spent:left),left<0?el('span',{className:'neg',textContent:'Budget thaandiduchu!'}):null);
+  const top=el('div',{className:'top'},head);
+  if(b!=null){const pct=got>0?Math.min(100,Math.max(0,Math.round(left/got*100))):0,ring=el('div',{className:'ring',role:'img',ariaLabel:`${pct}% meedhi`},el('b',{textContent:pct+'%'}));ring.style.setProperty('--p',pct);
+    if(pct>0)ring.append(el('i',{ariaHidden:'true'}));
+    top.append(ring)}
+  const short=v=>inr(Math.abs(v)>=1e4?Math.round(v):v),stat=(l,v)=>el('div',null,
+    el('span',null,icon(l==='Varavu'?'in':l==='Selavu'?'out':'clock'),l),
+    el('b',{className:v.length>10?'long-sum':v.length>7?'mid-sum':'',textContent:v}));
+  const now=new Date(),daysLeft=new Date(now.getFullYear(),now.getMonth()+1,0).getDate()-now.getDate()+1;
+  return el('section',{className:'bal'},contours(),top,el('div',{className:'stats'},stat('Varavu',b==null&&!inc?'–':short(got)),stat('Selavu',short(spent)),
+    m===cur?stat('Inaiku',short(td)):stat('Entries',String(entries(m).length))),
+    adj?el('p',{className:'adj',textContent:`Kadan + semippu: ${adj>0?'+':''}${sgn(adj)}`}):null,
+    el('div',{className:'row'},el('span',{textContent:m===cur&&left>0?`Oru naalaikku ${inr(Math.floor(left/daysLeft))} selavu pannalam`:''}),edit));
+}
+function entryForm(){
+  const[l1,a]=field(isIn(draft)?'Evlo varavu? (₹)':'Evlo selavu? (₹)',{className:'big',placeholder:'0',id:'amt',type:'number',inputMode:'decimal',min:0,step:'any',value:draft.amount});
+  const[l2,n]=field('Notes (edhukku?)',{id:'note',maxLength:120,value:draft.note,placeholder:'Tea, bus, grocery…'});
+  const[l3,d]=field('Date',{id:'date',type:'date',max:today(),value:draft.date||today()});
+  const[l4,t]=field('Time',{id:'time',type:'time',value:draft.time||nowT()});
+  a.oninput=()=>draft.amount=a.value;n.oninput=()=>draft.note=n.value;d.oninput=()=>draft.date=d.value;t.oninput=()=>draft.time=t.value;
+  let busy=false;
+  const inn=isIn(draft);
+  const[l5,c]=pick('Category','cat',[['',''],...catOpts()],draft.cat),[l6,p]=pick('Payment','pay',PAYS,draft.pay||lastPay());
+  const auto=()=>{const g=allCats().find(x=>x.id===guessCat(n.value));c.options[0].textContent=n.value.trim()?`${g.e} ${g.n} (auto)`:'Auto'};
+  auto();n.addEventListener('input',auto);c.onchange=()=>draft.cat=c.value;p.onchange=()=>draft.pay=p.value;
+  /* your own most used notes come first */
+  const freq={};if(!inn)[0,-1,-2].forEach(k=>entries(shiftMonth(today().slice(0,7),k)).forEach(e=>{if(e.note&&e.note.length<=16&&!e.bill)freq[e.note]=(freq[e.note]||0)+1}));
+  const mine=Object.keys(freq).filter(k=>freq[k]>=2).sort((x,y)=>freq[y]-freq[x]);
+  const names=inn?['Salary','Freelance','Bonus','Gift','Refund','Interest']:[...mine,...CHIPS].filter((x,k,l)=>l.findIndex(y=>y.toLowerCase()===x.toLowerCase())===k).slice(0,10);
+  const chips=el('div',{className:'chips'},...names.map(t=>el('button',{type:'button',textContent:t,ariaPressed:String(draft.note===t),onclick:ev=>{n.value=draft.note=t;auto();[...chips.children].forEach(x=>x.ariaPressed=String(x===ev.target))}})));
+  const kind=seg([['out','Selavu'],['in','💰 Varavu']],inn?'in':'out',v=>{draft.type=v;render()},'Type');
+  const f=form(editing?'Entry ah maathu':inn?'Enna varavu?':'Enna selavu panninga?','',[kind,l1,chips,l2,el('div',{className:'two'},!inn&&l5,l6),el('div',{className:'two'},l3,l4)],editing?'Update pannu':inn?'Varavu serthuko':'Selavu serthuko',async err=>{
+    if(busy)return;
+    const amt=Math.round(Number(a.value)*100)/100,date=draft.date||today(),time=draft.time||nowT();
+    if(!(amt>0)){err.textContent='Amount podunga.';return}
+    if(date>today()){err.textContent='Future date poda mudiyathu.';return}
+    busy=true;
+    const m=date.slice(0,7),old=editing,id=old&&old.date.slice(0,7)===m?old.id:Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+    const ok=await guard(async()=>{
+      await store.put(m,id,{amount:amt,note:n.value.trim(),date,time,type:inn?'in':'out',cat:inn?'':c.value||guessCat(n.value),pay:p.value,...(old?.bill?{bill:old.bill,bm:old.bm}:{})});
+      if(old&&old.id!==id)await store.put(old.date.slice(0,7),old.id,{gone:true});
+    },err);
+    busy=false;
+    if(ok){burst();sput('sk_pay',p.value);undo=null;flash=`${inr(amt)} save aachu (${dayName(date)})`;
+      if(!inn){const k=allCats().find(x=>x.id===(c.value||guessCat(n.value))),L=profile.limits?.[k.id],t=byCat(entries(m)).find(x=>x.cat.id===k.id)?.total||0;if(L&&t>L)flash+=`. ${k.n} limit thaandiduchu!`}
+      editing=null;draft=blank();document.activeElement?.blur();render()}
+  });
+  if(editing)f.append(el('button',{type:'button',textContent:'Cancel',onclick:()=>{editing=null;draft=blank();render()}}));
+  return f;
+}
+function list(items,withDate){
+  return el('ul',null,...items.map(e=>{
+    const inn=isIn(e),cat=inn?null:catOf(e);
+    const del=el('button',{className:'sm',type:'button',textContent:'Delete'});
+    del.onclick=async()=>{
+      if(del.dataset.sure){if(await guard(()=>store.put(e.date.slice(0,7),e.id,{gone:true}))){undo=e;flash='Delete aachu';render()}}
+      else{del.dataset.sure=1;del.textContent='Sure ah? Thirumba thattunga'}
+    };
+    const rep=el('button',{className:'sm',type:'button',textContent:'↻ Inaiku',ariaLabel:'Inaiku ku thirumba serthuko',onclick:ev=>{ev.currentTarget.disabled=true;act(()=>store.put(today().slice(0,7),newId(),{amount:e.amount,note:e.note||'',date:today(),time:nowT(),type:inn?'in':'out',cat:e.cat||'',pay:e.pay||''}),`${e.note||'Entry'} ${inr(e.amount)} inaiku serthachu`)}});
+    const ed=el('button',{className:'sm',type:'button',textContent:'Edit',onclick:()=>{editing=e;draft={amount:String(e.amount),note:e.note,date:e.date,time:e.time,type:inn?'in':'out',cat:e.cat||'',pay:e.pay||''};tab='today';render();scrollTo(0,0)}});
+    return el('li',null,el('span',{className:'ic',ariaHidden:'true',textContent:inn?'💰':cat.e}),el('span',{className:'n',textContent:e.note||'(no notes)'},el('small',{textContent:[withDate&&dayName(e.date)+' '+e.date.slice(0,4),t12(e.time),inn?'Varavu':cat.n,payName(e.pay)].filter(Boolean).join(' · ')})),el('span',{className:'a'+(inn?' in':''),textContent:(inn?'+':'')+inr(e.amount)}),el('span',{className:'acts'},rep,ed,del));
+  }));
+}
+/* PDF: each A4 page is drawn on a canvas, so Tamil notes and the rupee sign print correctly */
+function pdfPages(items,period){
+  const W=1240,H=1754,M=80,pages=[],isMonth=period.length===7;
+  const style=getComputedStyle(document.documentElement);
+  const family=key=>style.getPropertyValue(key).split(',')[0].trim();
+  const display=family('--disp'),body=family('--body');
+  const font=(s,w=400)=>`${w} ${s}px ${w>=700?display:body},"Mukta Malar","Noto Sans Tamil",system-ui,sans-serif`;
+  let c,x,y;
+  const text=(t,px,py,s,w,col='#14122b',al='left')=>{x.font=font(s,w);x.fillStyle=col;x.textAlign=al;x.fillText(t,px,py)};
+  const box=(px,py,w,h,col)=>{x.fillStyle=col;x.fillRect(px,py,w,h)};
+  const head=()=>{box(M,y,W-2*M,56,'#17143a');[['Date',M+16],['Time',M+220],['Notes',M+400]].forEach(([t,p])=>text(t,p,y+38,26,700,'#fff'));text('Amount',W-M-16,y+38,26,700,'#fff','right');y+=56};
+  const page=()=>{c=document.createElement('canvas');c.width=W;c.height=H;x=c.getContext('2d');box(0,0,W,H,'#fff');pages.push(c);y=M};
+  page();
+  box(0,0,W,230,'#17143a');text('Selavu Kanakku',M,105,60,700,'#ffc53d');
+  text(`${profile.name}  •  ${profile.mobile}`,M,170,30,400,'#fff');
+  text(isMonth?monName(period):dayName(period)+' '+period.slice(0,4),W-M,170,34,700,'#fff','right');
+  y=270;
+  const b=isMonth?budget(period):null,total=spentOf(items),inc=sum(items.filter(isIn)),adj=isMonth?adjust(period):0;
+  const stats=b==null?[['Total selavu',inr(total)],...(inc?[['Varavu',inr(inc)]]:[]),['Entries',String(items.length)]]:[['Varavu',inr(r2(b+inc))],['Selavu',inr(total)],...(adj?[['Kadan + semippu',sgn(adj)]]:[]),['Meedhi',sgn(leftOf(period))]];
+  const bw=(W-2*M-20*(stats.length-1))/stats.length;
+  stats.forEach(([l,v],i)=>{const px=M+i*(bw+20);box(px,y,bw,130,'#f4f2fb');text(l,px+24,y+45,26,400,'#625e82');let fs=44;for(x.font=font(fs,700);fs>20&&x.measureText(v).width>bw-48;x.font=font(--fs,700));text(v,px+24,y+102,fs,700)});
+  y+=170;head();
+  items.forEach((e,i)=>{
+    x.font=font(28);const lines=[''];
+    for(const ch of Array.from(`${e.note||'-'} (${[isIn(e)?'Varavu':catOf(e).n,payName(e.pay).replace(/^\S+ /,'')].filter(Boolean).join(', ')})`)){const k=lines.length-1;if(x.measureText(lines[k]+ch).width>480){const cut=lines[k].lastIndexOf(' ');if(cut>0&&ch!==' '){const rest=lines[k].slice(cut+1);lines[k]=lines[k].slice(0,cut);lines.push(rest+ch)}else lines.push(ch.trim())}else lines[k]+=ch}
+    const h=24+lines.length*38;
+    if(y+h>H-150){page();head()}
+    if(i%2)box(M,y,W-2*M,h,'#f7f6fc');
+    text(dayName(e.date),M+16,y+42,28);text(t12(e.time),M+220,y+42,28);
+    lines.forEach((l,k)=>text(l,M+400,y+42+k*38,28));
+    text((isIn(e)?'+':'')+inr(e.amount),W-M-16,y+42,28,700,isIn(e)?'#08704a':'#14122b','right');y+=h;
+  });
+  box(M,y+8,W-2*M,4,'#17143a');text('Total selavu',M+400,y+62,34,700);text(inr(total),W-M-16,y+62,34,700,'#14122b','right');
+  pages.forEach((p,i)=>{c=p;x=p.getContext('2d');text(`Page ${i+1} / ${pages.length}`,W/2,H-50,22,400,'#625e82','center')});
+  return pages;
+}
+function makePdf(pages){
+  const enc=new TextEncoder(),parts=[],offs=[];let len=0;
+  const put=d=>{const b=typeof d==='string'?enc.encode(d):d;parts.push(b);len+=b.length};
+  const obj=(n,body,stream)=>{offs[n]=len;put(`${n} 0 obj\n${body}\n`);if(stream){put('stream\n');put(stream);put('\nendstream\n')}put('endobj\n')};
+  put('%PDF-1.4\n');
+  obj(1,'<</Type/Catalog/Pages 2 0 R>>');
+  obj(2,`<</Type/Pages/Count ${pages.length}/Kids[${pages.map((_,i)=>`${3+i*3} 0 R`).join(' ')}]>>`);
+  pages.forEach((c,i)=>{
+    const n=3+i*3,jpg=Uint8Array.from(atob(c.toDataURL('image/jpeg',.92).split(',')[1]),ch=>ch.charCodeAt(0)),draw=enc.encode('q 595 0 0 842 0 0 cm /I Do Q');
+    obj(n,`<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</XObject<</I ${n+2} 0 R>>>>/Contents ${n+1} 0 R>>`);
+    obj(n+1,`<</Length ${draw.length}>>`,draw);
+    obj(n+2,`<</Type/XObject/Subtype/Image/Width ${c.width}/Height ${c.height}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length ${jpg.length}>>`,jpg);
+  });
+  const xref=len,count=3+pages.length*3;
+  put(`xref\n0 ${count}\n0000000000 65535 f \n`);
+  for(let n=1;n<count;n++)put(String(offs[n]).padStart(10,'0')+' 00000 n \n');
+  put(`trailer\n<</Size ${count}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF`);
+  return new Blob(parts,{type:'application/pdf'});
+}
+async function download(items,name){
+  if(!items.length){flash='Download panna entries illa.';render();return}
+  flash='';exportText='';
+  let blob;
+  try{await document.fonts?.ready;blob=makePdf(pdfPages(items,name.slice(7,-4)))}catch{flash='PDF ready panna mudiyala. Thirumba try pannunga.';render();return}
+  await offerFile(blob,name);
+}
+/* phones differ in what they allow, so offer both save and share */
+function pdfCard(){
+  const f=exportText,err=el('p',{className:'mute'});
+  const card=el('section',{className:'card',id:'pdfcard'},el('h2',{textContent:'File ready'}),el('p',{className:'mute',textContent:f.name}),
+    el('a',{className:'dlbtn',href:f.url,download:f.name,textContent:'Save pannu'}));
+  if(navigator.canShare?.({files:[f.file]}))card.append(el('button',{type:'button',textContent:'Share / WhatsApp ku anuppu',onclick:()=>navigator.share({files:[f.file]}).catch(()=>{})}));
+  card.append(err,el('p',{className:'mute',textContent:'WhatsApp / Instagram ulla irundhu thirandha download aagaadhu. Chrome / Safari la thirakkunga.'}));
+  return card;
+}
+function historyView(){
+  const items=all(viewMonth),days=[...new Set(items.map(e=>e.date))].reverse();
+  return[monthNav(),
+    balanceCard(viewMonth),
+    budgetOpen===viewMonth?budgetEditor(viewMonth):null,
+    calendarCard(viewMonth),searchCard(),
+    el('button',{className:'pri',textContent:'Maasam full ah download',onclick:()=>download(items,`selavu-${viewMonth}.pdf`)}),
+    ...days.map(d=>{const di=items.filter(e=>e.date===d);return el('section',{className:'card',id:'d-'+d},el('div',{className:'row'},el('h2',{textContent:`${dayName(d)} · ${inr(spentOf(di))}`}),el('button',{className:'sm',textContent:'Download',onclick:()=>download(di,`selavu-${d}.pdf`)})),list(di))}),
+    !days.length&&el('p',{className:'mute',textContent:'Indha maasathula entry edhum illa.'})];
+}
+function accountView(){
+  const m=today().slice(0,7);
+  const[l1,n]=field('Peyar',{id:'nm2',maxLength:40,value:profile.name});
+  const[l2,a]=field(`${monName(m)} amount (₹)`,{id:'bud2',type:'number',inputMode:'decimal',min:0,step:'any',value:budget(m)??''});
+  return[form('Account',`Mobile: ${profile.mobile}`,[l1,l2],'Save',async err=>{
+    const amt=Number(a.value);
+    if(!n.value.trim()||a.value===''||!(amt>=0)){err.textContent='Peyar, amount rendum venum.';return}
+    const nm=n.value.trim();if(accts.some(x=>x.id!==acctId&&x.name.toLowerCase()===nm.toLowerCase())){err.textContent='Indha peyar la already account irukku.';return}
+    if(await guard(async()=>{const p={...profile,name:nm};await store.saveProfile(p);profile=p;if(curEntry()?.name!==nm)await saveIdx(sess.get(),accts.map(x=>x.id===acctId?{...x,name:nm}:x));await setBudget(m,amt)},err)){flash='Save aachu';document.activeElement?.blur();render()}
+  }),
+  ...settingsCards(),
+  el('button',{textContent:'⇄ Vera account / pudhu account',onclick:showChooser}),el('button',{textContent:'Logout',onclick:logout}),deleteCard(),phoneDeleteCard()];
+}
+function render(){
+  app.querySelector('dialog[open]')?.close();
+  let kids;dirty=false;
+  const mob=sess.get();
+  if(!mob)kids=loginView();
+  else if(loadErr)kids=[el('h1',{textContent:'Selavu Kanakku'}),el('p',{className:'err',textContent:loadErr}),el('button',{textContent:'Logout',onclick:logout})];
+  else if(accts===null)kids=[el('h1',{textContent:'Selavu Kanakku'}),el('p',{className:'mute',textContent:'Unga kanakku load aaguthu…'})];
+  else if(acctId==null)kids=accts.length?chooserView(mob):setupView(mob);
+  else if(!ready.p||(profile&&!ready.m))kids=[el('h1',{textContent:'Selavu Kanakku'}),el('p',{className:'mute',textContent:'Unga kanakku load aaguthu…'})];
+  if(!kids){
+    if(!profile)kids=setupView(mob);
+    else if(profile.pin&&!unlocked)kids=lockView();
+    else if(profile.budgets?.[today().slice(0,7)]==null)kids=newMonthView(today().slice(0,7));
+    else{
+      const td=today(),todays=all(td.slice(0,7)).filter(e=>e.date===td);
+      const nav=el('nav',{ariaLabel:'Wallet'},...[
+        ['today','Inaiku'],['history','Pazhasu'],['report','Report'],['plan','Plan'],['account','Account']
+      ].map(([k,v])=>el('button',{ariaCurrent:String(tab===k),onclick:()=>{tab=k;flash='';undo=null;openId=null;exportText='';budgetOpen=null;render();scrollTo(0,0)}},WalletUI.navIcon(k),v)));
+      kids=[el('div',{className:'row greeting'},el('div',{className:'who'},mascot('sm'),el('div',null,el('h1',{className:profile.name.length>12?'long-name':'',textContent:`Vanakkam, ${profile.name}`}),el('p',{className:'mute',textContent:dayName(td)}))),el('button',{className:'sm',type:'button',ariaLabel:'Vera account',onclick:showChooser},icon('swap'),'Maathu')),nav];
+      if(tab==='today')kids.push(quoteCard(),balanceCard(td.slice(0,7)),...(budgetOpen?[budgetEditor(budgetOpen)]:[]),alertCard(),editing?null:quickCard(),entryForm(),el('section',{className:'card'},el('h2',null,icon('list'),'Inaiku kanakku'),todays.length?list(todays):el('p',{className:'mute',textContent:'Innum edhum serkala.'})),weekCard());
+      else if(tab==='history')kids.push(...historyView());
+      else if(tab==='report')kids.push(...reportView());
+      else if(tab==='plan')kids.push(...planView());
+      else kids.push(...accountView());
+      if(flash)kids.push(toast());
+      if(exportText)kids.push(pdfCard());
+    }
+  }
+  if(local)kids.push(el('p',{className:'mute',textContent:'Data indha phone browser la mattum save aagum. Account la irundhu adikkadi backup edunga.'}));
+  app.dataset.screen=!mob?'login':kids.some(k=>k?.tagName==='NAV')?tab:'setup';
+  app.replaceChildren(...kids.filter(Boolean));
+}
+let db=null,uid=null,stop=null,opened=0,timer=null;
+function close(){opened++;clearTimeout(timer);if(stop)stop();stop=null;store=null;profile=null;months={};ready={p:false,m:false};loadErr='';local=false;
+  tab='today';viewMonth=today().slice(0,7);editing=null;quick='';planTab='bills';openId=null;undo=null;unlocked=false;filt={q:'',cat:'',pay:''};budgetOpen=null;flash='';exportText='';draft=blank()}
+let accts=null,acctId=null;const MAXACC=5;
+const sget=k=>{try{return localStorage.getItem(k)}catch{return null}};
+const sput=(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch{}};
+const curEntry=()=>accts&&accts.find(a=>a.id===acctId);
+const newKey=(mob,id)=>db&&uid?`a${mob}_${id}`:`sk_a_${mob}_${id}`;
+const makeStore=e=>db&&uid?cloudStore(db.doc(`data/users/${uid}/${e.key}`)):localStore(e.key);
+/* the list of names under one mobile number; older single-account data becomes the first name */
+async function loadIdx(mobile){
+  if(db&&uid){
+    const s=await db.doc(`data/users/${uid}/idx${mobile}`).get();
+    if(s.exists)return s.data().accounts||[];
+    for(const k of ['profile','m'+mobile]){
+      const d=await db.doc(`data/users/${uid}/${k}`).get();
+      if(d.exists&&d.data().mobile===mobile)return[{id:'p0',name:d.data().name||'Account',key:k}];
+    }
+    return[];
+  }
+  const raw=sget('sk_idx_'+mobile);
+  if(raw){try{return JSON.parse(raw)}catch{}}
+  for(const k of ['sk_data_'+mobile,'sk_data']){
+    let d=null;try{d=JSON.parse(sget(k))?.profile}catch{}
+    if(d&&d.mobile===mobile)return[{id:'p0',name:d.name||'Account',key:k}];
+  }
+  return[];
+}
+async function saveIdx(mobile,arr){
+  if(db&&uid)await db.doc(`data/users/${uid}/idx${mobile}`).set({accounts:arr});
+  else localStorage.setItem('sk_idx_'+mobile,JSON.stringify(arr));
+  accts=arr;
+}
+async function open(mobile){
+  close();const mine=opened;accts=null;acctId=null;render();
+  try{
+    const list=await loadIdx(mobile);if(mine!==opened)return;
+    accts=list;
+    const saved=sget('sk_acct_'+mobile),pick=list.find(a=>a.id===saved)||(list.length===1?list[0]:null);
+    if(pick)openAcct(mobile,pick.id);else render();
+  }catch{if(mine===opened){loadErr='Data load aagala. Page ah reload pannunga.';render()}}
+}
+function openAcct(mobile,id){
+  close();const mine=opened;acctId=id;sput('sk_acct_'+mobile,id);
+  try{
+    store=makeStore(curEntry());local=!(db&&uid);
+    timer=setTimeout(()=>{if(!ready.p)app.append(el('p',{className:'err',textContent:'Data innum varala. Internet check pannunga.'}))},10000);
+    stop=store.watch()||null;
+  }catch{if(mine===opened)loadErr='Data load aagala. Page ah reload pannunga.'}
+  render();
+}
+function showChooser(){close();acctId=null;render();scrollTo(0,0)}
+function logout(){resetChallenge();sess.set(null);close();accts=null;acctId=null;render();scrollTo(0,0)}
+function chooserView(mob){
+  return[mascot('md'),el('h1',{textContent:'Yaar kanakku?'}),el('p',{className:'mute',textContent:`${mob} la ${accts.length}/${MAXACC} account`}),
+    el('section',{className:'card'},...accts.map(a=>el('button',{type:'button',className:'acc',onclick:()=>openAcct(mob,a.id)},el('span',{className:'ic',ariaHidden:'true',textContent:(a.name.trim().charAt(0)||'?').toUpperCase()}),el('span',{textContent:a.name})))),
+    addAcctForm(mob),el('button',{type:'button',textContent:'Logout',onclick:logout})];
+}
+function addAcctForm(mob){
+  if(accts.length>=MAXACC)return el('p',{className:'mute',textContent:`Oru number ku max ${MAXACC} account dhaan. Pudhusu serkka, oru account ah delete pannunga.`});
+  const[l,i]=field('Pudhu peyar',{id:'newacc',maxLength:40,autocomplete:'off'});
+  return form(`Pudhu account serkka (${accts.length}/${MAXACC})`,'',[l],'Account create pannu',async err=>{
+    const nm=i.value.trim();
+    if(!nm){err.textContent='Peyar podunga.';return}
+    if(accts.some(x=>x.name.toLowerCase()===nm.toLowerCase())){err.textContent='Indha peyar la already account irukku.';return}
+    const id='a'+Date.now().toString(36),e={id,name:nm,key:newKey(mob,id)};
+    if(await guard(()=>saveIdx(mob,[...accts,e]),err)){document.activeElement?.blur();openAcct(mob,id)}
+  });
+}
+async function start(){
+  if(window.claude){
+    try{const[d,u,x]=await Promise.all([claude.use('db'),claude.use('user'),claude.use('downloads')]);db=d;dl=x;uid=u?await u.id():null}catch{}
+  }
+  const mobile=sess.get();
+  if(mobile){resetChallenge();open(mobile)}else resumeChallenge();
+}
+// A second open tab must not keep writing data after the number has been deleted.
+window.addEventListener('storage',event=>{
+  if(event.storageArea!==localStorage||event.key!=='sk_session')return;
+  resetChallenge();close();accts=null;acctId=null;
+  const mobile=sess.get();
+  if(mobile)open(mobile);else render();
+});
+app.addEventListener('input',e=>{if(!e.target.closest('dialog'))dirty=true});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){hiddenAt=Date.now();return}
+  if(profile?.pin&&unlocked&&Date.now()-hiddenAt>120000){unlocked=false;render();return}
+  if(ready.p&&ready.m)sync();
+});
+navigator.storage?.persist?.().catch(()=>{});
+setTheme(sget('sk_theme'));
+start();
+if("serviceWorker" in navigator&&location.protocol.startsWith("http"))navigator.serviceWorker.register("sw.js").catch(()=>{});
+})();
+</script>
+</body>
+</html>
